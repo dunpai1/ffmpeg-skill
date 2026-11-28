@@ -61,6 +61,9 @@ $S/run.sh probe.py clip.mp4 --json-brief
 - `--aspect 9:16 --fit crop` does not upscale: a 1920x1080 source yields 608x1080. That is intended;
   `export.py --preset reels` does the scale to 1080x1920.
 - Apple VideoToolbox is opt-in (`--hw` / `FFMPEG_SKILL_HW=1`).
+- `doctor` prints ``ffmpeg-skill unknown (this installed copy; re-run `npx ffmpeg-skill`)``
+  because a copied install carries no `package.json`; that hint is upstream's and is no longer
+  how this fork updates — see "Updating".
 - MCP server (`mcp/server.py`) is present but **not** registered in DSH: its default `tools/list` is
   ~77 kB (~19k tokens), which is worse than loading this skill on demand.
 
