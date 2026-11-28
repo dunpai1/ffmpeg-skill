@@ -69,18 +69,27 @@ $S/run.sh probe.py clip.mp4 --json-brief
 
 ## Updating
 
-The fork is the update source: the skill is copied from a checkout, not installed from npm.
+The fork is the update source: the skill is copied from a checkout, not installed from npm, and
+one command follows upstream's release tags:
 
 ```sh
-cd <this checkout>
-git remote add upstream https://github.com/kajisho5/ffmpeg-skill.git   # once
-git fetch upstream && git merge upstream/main                          # take a new release
-bin/sync-to-dsh.sh                                                     # into ~/.dsh/skills
+bin/update-from-upstream.sh           # newest vX.Y.Z: fetch, merge, regenerate, test, sync, push
+bin/update-from-upstream.sh --check   # report only; exit 10 means a release is waiting
 ```
 
-- A merge that rewrites the top of `SKILL.md` conflicts loudly: keep the fork's note, then
-  `python3 .github/scripts/build_plugin_skill.py --write` (the generated `skills/ffmpeg-skill/SKILL.md`
-  must match, `tests/test_contract.py` fails otherwise) and commit the merge.
+- Exit `0` = already current, `10` = updated (with `--check`: update available), `4` = the release
+  clashes with this fork's edits and nothing was merged. It refuses a dirty tree, and a failed
+  verification leaves the merge in place but neither syncs nor pushes.
+- Conflicts are predicted with `git merge-tree` before anything is touched, so the working tree is
+  never left half-merged.
+- Verification is `tests/test_contract.py -k skill` (16 tests, ~10 s), then `bin/sync-to-dsh.sh`.
+  Everything it did goes to `${XDG_STATE_HOME:-~/.local/state}/ffmpeg-skill/update.log`.
+- A DSH schedule runs it every Monday morning and reports that log line; the schedule itself lives in
+  the harness (and only fires on a Monday the session is opened), not in this repo.
+- By hand, or if `--check` ever reports a conflict: keep the fork's note at the top of `SKILL.md`,
+  then `python3 .github/scripts/build_plugin_skill.py --write` (the generated
+  `skills/ffmpeg-skill/SKILL.md` must match, `tests/test_contract.py` fails otherwise), commit, and
+  `bin/sync-to-dsh.sh`.
 - Pin the release rather than tracking `main` day by day while a deliverable is in flight: upstream
   ships breaking (`feat!`) changes between minor versions.
 - `npm` is no longer the install path here. If you ever `npm pack` again,
