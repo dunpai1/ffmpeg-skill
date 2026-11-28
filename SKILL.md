@@ -7,6 +7,13 @@ description: 'Edit video and audio with local FFmpeg: cut, join, reframe, speed,
 
 ## Quick start
 
+> **This fork (`dunpai1/ffmpeg-skill`, macOS / DeepSeek Harness):** on top of upstream it carries
+> `run.sh` (pins `/opt/homebrew/bin/python3.14`), `LOCAL.md` (install notes and update procedure) and
+> `bin/sync-to-dsh.sh` (copies the skill into `~/.dsh/skills`). Here `python3` on PATH is Homebrew
+> **3.14.2** through the `~/.local/bin/python3` shim, so `python3 <skill-dir>/scripts/<name>.py ...`
+> works as documented; where `python3` resolves to Apple's 3.9.6 (bare PATH, GUI-launched app) use
+> `run.sh <name>.py ...` instead. `ffmpeg` is 9.0.2 at `~/.local/bin/ffmpeg`.
+
 Run `python3 <skill-dir>/scripts/<name>.py`; the table below routes requests, `--help` lists every flag.
 MCP lists 12 by default. Set `FFMPEG_SKILL_MCP_TOOLS=probe,cut,fit,export,check` for a smaller editing list. All 41 stay callable by name.
 
