@@ -84,8 +84,8 @@ bin/update-from-upstream.sh --check   # report only; exit 10 means a release is 
   never left half-merged.
 - Verification is `tests/test_contract.py -k skill` (16 tests, ~10 s), then `bin/sync-to-dsh.sh`.
   Everything it did goes to `${XDG_STATE_HOME:-~/.local/state}/ffmpeg-skill/update.log`.
-- A DSH schedule runs it every Monday morning and reports that log line; the schedule itself lives in
-  the harness (and only fires on a Monday the session is opened), not in this repo.
+- A DSH schedule runs it every Monday at 14:00 (Asia/Shanghai) and reports that log line; the schedule
+  itself lives in the harness (and only fires on the first Monday opening after 14:00), not in this repo.
 - By hand, or if `--check` ever reports a conflict: keep the fork's note at the top of `SKILL.md`,
   then `python3 .github/scripts/build_plugin_skill.py --write` (the generated
   `skills/ffmpeg-skill/SKILL.md` must match, `tests/test_contract.py` fails otherwise), commit, and
