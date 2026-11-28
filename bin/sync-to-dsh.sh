@@ -24,7 +24,9 @@ for f in SKILL.md README.md LICENSE run.sh LOCAL.md; do
 done
 for d in scripts references templates mcp docs; do
     mkdir -p "$dst/$d"
-    cp -R "$src/$d/." "$dst/$d/"
+    # tar, not cp -R: it can leave __pycache__ behind without deleting anything in the target.
+    ( cd "$src/$d" && tar cf - --exclude '__pycache__' --exclude '*.pyc' . ) |
+        ( cd "$dst/$d" && tar xf - )
 done
 
 chmod +x "$dst/run.sh"
