@@ -9,6 +9,10 @@ be checked against the tree, not against this note.
 Three earlier review rounds (2026-09-12) re-reported several of these; that is why the file
 exists. When a decision changes, edit the entry in the same PR.
 
+The decisions after this file's last section are files in
+[design-decisions.d/](design-decisions.d/), one each; a new decision is added there, never here
+(its README says how). Read both: `grep -rn WORD docs/design-decisions.md docs/design-decisions.d/`.
+
 <!-- contents:start -->
 **By topic:**
 
@@ -80,6 +84,7 @@ exists. When a decision changes, edit the entry in the same PR.
 - [After 4.14.0 — an FFmpeg the test suite does not run is said, not refused (#556)](#after-4140--an-ffmpeg-the-test-suite-does-not-run-is-said-not-refused-556)
 - [After 4.14.0 — a timed zoom on video (#647)](#after-4140--a-timed-zoom-on-video-647)
 - [After 4.14.0 — a protocol allow-list on every input and FFMPEG_SKILL_ROOTS (#572)](#after-4140--a-protocol-allow-list-on-every-input-and-ffmpeg_skill_roots-572)
+- [After 4.17.0 — join.py joins without a crossfade by default (#681)](#after-4170--joinpy-joins-without-a-crossfade-by-default-681)
 - [After 3.3.0 — non-finite numbers are refused in one place](#after-330--non-finite-numbers-are-refused-in-one-place)
 - [After 3.4.3 — the MCP Registry entry is published by the release, not by hand](#after-343--the-mcp-registry-entry-is-published-by-the-release-not-by-hand)
 - [After 3.6.0 — a fold-down, a tone map and an overlay keep the source's levels and depth](#after-360--a-fold-down-a-tone-map-and-an-overlay-keep-the-sources-levels-and-depth)
@@ -144,6 +149,12 @@ exists. When a decision changes, edit the entry in the same PR.
 - [After 4.18.0 — a preview of the whole project, joins of a cut to listen to, and each clip's decisions (#581)](#after-4180--a-preview-of-the-whole-project-joins-of-a-cut-to-listen-to-and-each-clips-decisions-581)
 - [After 4.20.0 — a template render is encoded once (#357)](#after-4200--a-template-render-is-encoded-once-357)
 - [After 4.18.0 — an ordinary edit asks for the brief document (#682)](#after-4180--an-ordinary-edit-asks-for-the-brief-document-682)
+- [After 4.17.0 — SKILL.md keeps only the rows a model needs (#687)](#after-4170--skillmd-keeps-only-the-rows-a-model-needs-687)
+- [After 4.18.0 — FLV is refused for B-frame video, and NUT, FLV and MPEG-TS lengths are read from packets (#762)](#after-4180--flv-is-refused-for-b-frame-video-and-nut-flv-and-mpeg-ts-lengths-are-read-from-packets-762)
+- [After 4.19.0 — the items of #696 closed here](#after-4190--the-items-of-696-closed-here)
+- [After 4.17.0 — when a word is said: scenes.py --find (#692)](#after-4170--when-a-word-is-said-scenespy---find-692)
+
+**After these:** one file per decision in [design-decisions.d/](design-decisions.d/), named by the date it was added.
 <!-- contents:end -->
 
 ## Time limits
@@ -3080,13 +3091,42 @@ and a late sound padded with silence (`aresample=async=1:first_pts=0`), through 
   the encoders are still not switched to VP9/Opus for a WebM name. A stream copy is still left to
   the muxer, since what it copies is not in the command. The same check refuses an `.mxf` output of
   the tools' libx264/AAC encode (#736): MXF takes PCM sound only ("not supported by the bitstream
-  filter 'pcm_rechunk'"), and with PCM the H.264 of the default B-frame line still wrote dts the
-  muxer rejects on a read-back, so the encoders are not switched to PCM for an `.mxf` name (nothing
+  filter 'pcm_rechunk'"), and with PCM the write succeeds but stores the default line's B-frame
+  H.264 without its reorder (ffprobe reads the frame pts as `0,3,2,4,1,...`, a decode of a 38-frame
+  file warns of non monotonic dts and gives 37 frames; #754 corrected the wording, which said the
+  muxer rejected the dts), so the encoders are not switched to PCM for an `.mxf` name (nothing
   here writes MPEG-2 or DNxHD); the hint names `.mov` (`--codec prores`) and `.mkv`. A stream copy
-  (`cut.py` without `--accurate`, `metadata.py`) still writes MXF. metadata.py and `export.py --preset
-  copy`, stream copies, keep the source's extension. Code: `_common.decision.default_output()`, `NO_DEFAULT_ENCODE_EXT`. Tests:
+  (`cut.py` without `--accurate`, `metadata.py`) still writes MXF. Not done, and the way to do it
+  if MXF from a re-encode is wanted: one entry in the container table that encodes PCM at 48 kHz,
+  passes `-bf 0` to libx264 and refuses HEVC/AV1 and the frame rates MXF does not list, with a test
+  that reads the file back and checks the frame count and monotonic pts, not only the codec.
+  The same check refuses an `.avi`, `.wmv` or `.asf` output of the H.264/HEVC encoders (#754):
+  those containers store no presentation time, so the B-frame line reads back with none (ffprobe's
+  pts is N/A for every frame). The write succeeds and a straight decode gives every frame in order,
+  but a reader that seeks gets nothing: `ffmpeg -ss 0` of a 320x240 clip decodes no picture from
+  the AVI and the ASF alike (from a 160x90 ASF it decodes all of them; an AVI's HEVC decodes none
+  even without a seek, ProRes in ASF none either). That is what the decode step of `cut --accurate`
+  and `export` reported as undecodable: not a false negative, a file a seeking reader cannot play;
+  the other tools' AVIs had the same video and said verified: true (`cut`, `loop` and `loudness`
+  false for other steps), because their checks do not decode after a seek. A stream copy
+  of B-frame video from another container is refused there too (`loudness.py` copied an MP4's
+  H.264 into `.avi`, whose header then gave the sound 3.093 s for 3.0), by its `has_b_frames`;
+  a copy from the same container keeps what it had. `-bf 0` for an AVI name would make the
+  encode right, as for MXF above, and is not done for the same reason: the encoder line is not
+  switched by the output's name. FLV keeps its pts, but a seek to the start of the same B-frame
+  line fails there too; it is refused by the same table since #762 (After 4.18.0, below).
+  An `.avi`/`.wmv` source keeps its extension in a default output name (`NO_DEFAULT_ENCODE_EXT`
+  holds `.webm` only), so a re-encode of one with no `-o` is refused with the hint rather than
+  renamed: a stream copy of WMV video into an `.mp4` default would fail in the muxer instead.
+  An `.mpg`/`.mpeg` output of the tools' AAC line is refused by the same table (#754's sweep): the
+  MPEG-PS muxer takes MP1/MP2/MP3, AC-3, DTS and DVD PCM sound only ("Unsupported audio codec"),
+  so every re-encoding tool failed `kind: ffmpeg` after the encode started and a dry run said
+  completed. A stream copy of AAC into it is left to the muxer, as for the others. metadata.py and `export.py --preset
+  copy`, stream copies, keep the source's extension. Code: `_common.decision.default_output()`, `NO_DEFAULT_ENCODE_EXT`,
+  `_common.runner._CONTAINER_ENCODERS`, `_copies_reordered_video()`. Tests:
   `Issue415Tests.test_a_webm_source_gets_an_mp4_default_output_that_the_run_writes`,
-  `test_a_webm_output_of_an_h264_encode_is_refused_before_ffmpeg_runs`.
+  `test_a_webm_output_of_an_h264_encode_is_refused_before_ffmpeg_runs`,
+  `test_an_avi_or_asf_output_of_b_frame_video_is_refused_before_ffmpeg_runs`.
 - **`waveform.py --title/--srt/--text --dry-run` says its text sizes are placeholders.** The title
   and captions are drawn by graphics.py and caption.py on the visualisation render, which a dry run
   does not write, so their planned font size and motion offset are 0 (the real run's are measured
@@ -3880,6 +3920,37 @@ Tests: `SmartCutTests` in `tests/test_cut_copy.py`.
   `test_ffmpeg_skill_roots_keeps_every_input_and_output_under_the_named_directories` (every tool
   in `tests/sweep.py`'s table, plus `join`, `render` (an output and a `--work` outside), `batch` (an `output_dir` outside), `sequence` and a `--plan`).
 
+## After 4.17.0 — join.py joins without a crossfade by default (#681)
+
+- **`join.py`'s default is `--transition none`: "join these" is the clips' summed length.** It was
+  `--transition fade --duration 0.5`, so a request to join, stitch or put one clip after another
+  came out 0.5 s shorter per boundary with the clips blended across each cut, and a caller that
+  read `expected_duration` read the shortened length back as what was asked. In the 24-request
+  benchmark behind #681 one small model reported `join_mixed` done on a short file for this reason
+  (one run: a pointer, not a rate). A crossfade is a creative choice the caller names
+  (`--transition fade`, `dissolve`, `fadeblack`, ...), as the skill's boundary says it should be;
+  the default no longer makes it for them.
+- **It changes what an existing call writes, and that was decided, not slipped in.** The issue
+  offered keeping the default and splitting the routing (no behaviour change); the owner chose
+  the change on 2026-11-27. The changelog says it under `### Changed` with the way back
+  (`--transition fade`), and `docs/contract.md`'s 4.x promise names it as the one owner's exception
+  to "behaviour changes only to fix a defect or track an FFmpeg change".
+- **`--duration` with no transition is refused, not ignored.** Its default is no longer 0.5 but
+  unset (0.5 s when a transition is named). Without `--transition` it used to be the crossfade's
+  length, so a caller that wrote `join.py a b --duration 1` meant a fade; after the change it would
+  have joined end to end with `verified: true`. With `--transition none` it was already ignored.
+  Both are a `kind: input` refusal whose hint names `--transition fade`.
+- **Callers inside the repository keep their output.** `render.py` reads its project's
+  `transition` (a 0.5 s fade unless the project says otherwise) and always
+  passed `--transition` to join.py by name; it now passes `--duration` only with a transition. The
+  timeline export (`_common/timeline.py`) reads the same project default. Every demo
+  (`demos/build.py`, `demos/showcase.py`, `demos/pages_videos.py`) already names its transition.
+- Code: `join.main()` (the two `add_argument` calls and the refusal after `apply_common`),
+  `render.py`'s join stage. Test: `test_join_default_is_end_to_end_and_a_crossfade_is_asked_for`
+  (tests/test_editing.py): two clips of 2 s and 3 s joined with no flag are 5 s, `expected_duration`
+  5.0 and `transition_frames` 0; `--transition fade` is 4.5 s; `--duration` alone and with
+  `--transition none` are refused.
+
 ## After 3.3.0 — non-finite numbers are refused in one place
 
 - **`add_common()` registers `finite_float` for every `type=float`; `parse_time()` refuses a
@@ -4174,7 +4245,7 @@ Tests: `SmartCutTests` in `tests/test_cut_copy.py`.
   `anullsrc -t {:.3f}` for a part without sound is padded and trimmed to that part's sample
   count like every other part (`apad=whole_len=N,atrim=end_sample=N`), and silence padded with
   silence is the same silence: two 37-frame parts at 30000/1001 came out as 94494 samples for 59
-  frames (the default transition) under `-t 1.235`, and a 31-frame part ahead of a 37-frame one
+  frames (a 0.5 s fade, join.py's default until #681) under `-t 1.235`, and a 31-frame part ahead of a 37-frame one
   as 84885 samples for 53 frames under `-t 1.034`. `insert.py` and `background.py` have no
   sound, and their `-t` is applied in the 1/fps time base of the picture they generate, where
   FFmpeg rounds it to the nearest frame:
@@ -4616,7 +4687,8 @@ Tests: `SmartCutTests` in `tests/test_cut_copy.py`.
   as `audio.py` does in its graph, ended the track on the sample on 6.1.1, 7.1 and 9.0.2 and
   never ended on FFmpeg 8.0.1 (`atempo=...,aformat,apad=whole_len=N,atrim=end_sample=N,atrim=end=T`
   with `-t`: every such run in CI was killed at the 1800 s limit, #514). It is not shipped; the
-  3.8.3 behaviour stays and the item stays open on #470.
+  3.8.3 behaviour stays and the item stays open on #470. `audio.py --tempo` is a different graph
+  (the same chain inside `-filter_complex`, after `amix`) and ends on 8.0.1: see "After 4.19.0".
 - **`sync.py --trim-second` delays to the sample.** The 3.8.3 entry kept `adelay=<ms>` because
   "its `-af` reaches every audio track the second file has". That sentence is wrong: the command
   maps the default selection, or with several streams the probed picture and sound
@@ -6772,24 +6844,59 @@ is pixels on `overlay.py` and a factor on `proxy.py`).
 
 ## After 4.3.0 — the AAC coder is named from FFmpeg 9.1 on (#659)
 
-- **Every AAC track is written with `-aac_coder twoloop` on FFmpeg 9.1 and later.** 9.1 changed
+- **Every AAC track is written with `-aac_coder fast` on FFmpeg 9.1 and later.** 9.1 changed
   the encoder's default to a new coder (`nmr`). Measured on `9.1-essentials_build-www.gyan.dev`:
   mono at 192k behind 0.1 s or 2.5 s of silence never returned (a 48-byte file after the time
   limit), while 64k to 160k, 256k, the same sound as stereo, a 1.0 s delay, and `-aac_coder
-  twoloop` or `fast` at 192k all ended in 0.2 s. `twoloop` was the default up to 9.0, so the sound
-  is the one every older build writes. It is not a bitrate rule for mono: the cases that end and
-  the ones that do not were found by trying, and a rule drawn around them would be a guess about
-  an encoder that is not ours.
+  twoloop` or `fast` at 192k all ended in 0.2 s. 4.3.0 named `twoloop`, the default up to 9.0.
+- **`twoloop` does not end either; `fast` does (2026-11-28).** Two retimed mono tracks (`fit.py
+  --method speed` to 0.91x and `speedramp.py` 2x over the first second, both led by `adelay`)
+  ran past 900 s on 9.1 with `twoloop`. Taken apart on the same build
+  (`.github/scripts/ffmpeg_next_tempo_probe.py`, which the "ffmpeg next" probe now runs too): the filter chain alone
+  wrote its WAV in 0.0 s, and that WAV encoded to AAC never ended with `twoloop` at 160k or 192k
+  nor (for the 0.91x track) with the default coder; `fast` ended in 0.1 s on every case, mono and
+  stereo, as did `twoloop` on the same sound as stereo. So the pin names `fast`. Its quality is the
+  encoder's own fast search, a little below `twoloop` at the same bitrate; a caller who wants
+  another coder names it, and a command that names one keeps it. It is not a bitrate or channel
+  rule: the cases that end and the ones that do not were found by trying, and a rule drawn
+  around them would be a guess about an encoder that is not ours.
 - **It is one step on the path every command takes** (`runner.pin_aac_coder` in `run`), not an
   argument added in the 25 tools that write AAC: a new tool cannot forget it, and the plan under
   `--dry-run` shows it. Older builds get the command they always got, so no golden command
-  changes there. A command that names a coder keeps it.
-- **To be removed, not kept:** when a 9.x release returns from the probe's 192k mono case
+  changes there; on 9.1 a test that pins a whole argv applies `pin_aac_coder` to the expected one,
+  as it applies `bt709_tag_args()` (#659: `test_waveform_without_image_is_byte_identical_to_1_15`
+  failed with the pin forced on, the one such test found). A command that names a coder keeps it.
+- **To be removed, not kept:** when a 9.x release returns from the probe's 192k mono case and
+  the two retimed tracks with its default coder
   (`.github/scripts/ffmpeg_next_probe.py`, run from the "ffmpeg next" workflow), the pin gets an
-  upper version. Until then CI installs a pinned FFmpeg on Windows; the feed's newest is read by
-  that workflow on demand.
-- Pinned by `test_an_aac_track_is_written_with_the_older_coder_from_ffmpeg_9_1`
+  upper version. CI installs a pinned FFmpeg on Windows (9.1.0 since this was closed); the feed's
+  newest is read by that workflow on demand before the pin moves.
+- Pinned by `test_an_aac_track_names_the_coder_that_ends_from_ffmpeg_9_1`
   (tests/test_orchestration.py).
+- **The rest of the 9.1 run was the tests, not the tools.** Read from the one full Windows run on
+  9.1.0 (job log of run 44835283620) and reproduced here on 6.1.1 where the cause is not the
+  build:
+  - `sync.py --replace-audio` and `verify.py --quick` running to their limit were the coder
+    above; with the pin both end on 9.1 (the probe's run after #660: 1.8 s, 1.2 s, verify exit 0).
+  - The three tests that added up AAC packet durations were changed in #660 (9.1 writes a full
+    last packet and states the discard; a decoder returns the samples asked for).
+  - `test_multicam_switch_energy_picks_the_loudest_camera`: its two cameras shared no sound (a
+    440 Hz tone each, loud and quiet swapped), so the alignment put camera 1 6.017 s late on
+    6.1.1 too, lining up the loud halves, and every late window was a tie between two tones at
+    0.01 that the encoder's noise decided (9.1 gave 10.25-12 s to camera 0). The cameras now hear
+    one scene, 6 dB apart; the test asserts the 0 s alignment, which the old pair fails on any build.
+  - `test_loudness_keeps_each_sound_where_its_picture_is`: four equal beeps measure a range of
+    0.10 LU, and loudnorm runs dynamic for a range of 0 at any target (`loudnorm_mode`, the same
+    rule as af_loudnorm.c). The -30 run came out dynamic on 9.1; with the target, true peak and
+    threshold all far from their limits, a range read as 0 is the one input that does that, so it
+    is the likely cause, not a measured one. The first two beeps are now 6 dB down (1.7 LU) and
+    the test asserts a range of at least 1 LU; a failure prints each run's mode, range and ceiling.
+  - Swept with the pin forced on for every version (a scratch copy, `>= (9, 1)` replaced by
+    `True`, on 6.1.1, which has the `twoloop` coder): test_contract and test_audio's
+    waveform/audiogram tests. One test failed, the waveform argv above, and now follows the pin.
+- **What only Windows CI on 9.1 confirms:** that these two tests pass there, and that nothing else
+  in the suite fails on 9.1 now that the coder is pinned. The suite has not run whole on 9.1 since
+  #660; the pull request that moved the pin to 9.1.0 is that run.
 
 ## After 4.3.3 — a picture that is mostly bars is said, not changed (#665)
 
@@ -7598,3 +7705,163 @@ SKILL.md asked for `--json` on an ordinary edit, and every writing tool's `--jso
   `test_json_brief_keeps_what_a_caller_decides_from_on_ordinary_edits`,
   `test_json_brief_keeps_the_verification_step_that_did_not_pass` (tests/test_editing.py),
   `test_skill_md_sends_an_ordinary_edit_to_json_brief` (tests/test_contract.py).
+## After 4.17.0 — SKILL.md keeps only the rows a model needs (#687)
+
+- **SKILL.md's request table keeps a row only where the right command is not the obvious one**: an
+  option that must be there (`--segments`, `--filler --words`, `--snap beats`, `--width 1080`, `--mute`,
+  `--duration` on `export.py`), two tools that could both be meant (`overlay.py --video` and `insert.py`
+  for "insert", `audio.py --voice` and `denoise.py` for "hiss", `fit.py --fade-in` and `render.py`),
+  a request with no tool (`--brand`), and the rows a test or a measured miss depends on (filler, beats,
+  `--jobs auto`, `--cache`, the "make it vertical" row, `fit.py --fade-in`, `export.py --duration`,
+  `audio.py --mute`). 80 rows became 35. A request a model gets right from the tool's name ("reverse
+  this clip") moved to `references/requests.md`, which now holds every request (102 rows), and
+  SKILL.md names the moved tools in one line so none reads as missing.
+- **The tool names stay in SKILL.md even where their rows went.** "If none of the 41 scripts exposes
+  a feature, say so" is only safe when the model can see all 41 names; the table no longer lists
+  them, so the paragraph above it does.
+- **"Make it exactly 60 seconds" moved into the ask/assume line on duration**, which already said
+  `--method trim` and `fit_method_required` and now names `fit.py`; the MCP list sentence moved to
+  `references/flags.md`, which already had it; the timestamps reference row went (the Times line
+  above the table points there).
+- **The contract's `examples` read SKILL.md first, then `references/requests.md` for a tool SKILL.md's
+  table does not name**, so every tool keeps at least one example and a tool SKILL.md names keeps
+  exactly SKILL.md's rows. No line of shipped code was added (`skill_examples()`, net 0).
+- **The ceiling came down with the file: 180 lines and 16,000 bytes** (it was 220 and 30,000; the
+  file is now 175 lines and 14.8 KB). The table is the part that grows, and at the old ceiling the
+  fix was merging rows into two-request lines, which is harder to pick a command from.
+- **Not measured here.** Which rows a model needs was judged from the rule above, the routing tests
+  and the measured stumbles in `docs/stumbles.jsonl`, not from a new model run: the benchmark (#677)
+  and a first-try round need a model, and `tests/first_try.py` does not read SKILL.md (its agent
+  sees only the tool names). If a benchmark after this shows a request routed worse, its row comes
+  back.
+- Tests: `test_skill_md_stays_within_the_agent_reading_budget` (tests/test_orchestration.py),
+  `test_skill_md_stays_under_its_byte_budget`, `test_examples_are_parsed_from_skill_md_and_cover_every_tool`,
+  `test_skill_md_routes_the_1_17_features` (tests/test_contract.py).
+## After 4.18.0 — FLV is refused for B-frame video, and NUT, FLV and MPEG-TS lengths are read from packets (#762)
+
+Found by #754's sweep (tests/sweep.py with every `.mp4` output swapped per extension, every file read
+back), on FFmpeg 6.1.1 with a 3 s 320x240 30 fps libx264/AAC source.
+
+- **An `.flv` output of the H.264/HEVC encoders is refused before ffmpeg runs, as `.avi` is.** FLV
+  keeps each packet's pts, but with the tools' B-frame line `ffmpeg -ss 0` of the file says "could
+  not seek to position 0.046" and reads on from where probing left it, past the clip's only
+  keyframe: 0 of 90 pictures decode (49 of 90 for libx265, which FFmpeg 6.1 also writes to FLV).
+  25 of the sweep's 26 tools wrote such a file; 23 said `verified: true`, because no check of
+  theirs seeks (`loop` and `loudness` said false for the length below). `-flvflags
+  add_keyframe_index` changes nothing (0 of 90); `-bf 0`, or `-preset ultrafast`, which has no
+  B-frames, gives 90 of 90. The encoder line is still not switched by the output's name (#754, above),
+  so the refusal is by encoder name and also refuses an ultrafast line that would have been right;
+  `-bf 0` for an FLV name is the way to write FLV from a re-encode if that is wanted, with a test that
+  counts the frames after `-ss 0`. A stream copy of B-frame video from another container is refused by
+  `_copies_reordered_video()` (an MP4's copy decodes 0 of 90 after `-ss 0`; one without B-frames 90),
+  and a copy of an FLV into FLV keeps what it had. The hint names `.mp4`, `.mov` and `.mkv`.
+- **A NUT, FLV or MPEG-TS stream's length is where its last packet ends.** NUT and FLV state no
+  stream duration, so `loudness.py` said "the output reports no duration" for a NUT whose read-back
+  was clean, and NUT's container duration is its last packet's pts, not a length (`loop.py` read
+  6.061 s for 6.0). MPEG-TS states one, estimated from the last PES timestamp, and a PES of sound
+  holds several AAC frames: a stream copy cut into `.ts`, `.m2ts` or `.mts` read its sound as
+  1.259 s for the 1.536 s its packets hold, and `stream_lengths` failed it (0.363 s short against
+  0.25). `probe()` now reads the packets of those three containers' last 10 s (ffprobe
+  `-read_intervals`, no decode) and gives each stream its last packet's pts plus duration less its
+  start; for NUT and FLV, whose streams state nothing, the container's length is the latest end
+  less the file's start. A stream with no packet in that window keeps what ffprobe said, so a NUT
+  sound that stops more than 10 s before the picture is still `not_measured`, never guessed. The
+  length of a NUT, FLV or MPEG-TS sound counts its first AAC frame, which those containers do not
+  mark as priming, as Matroska's DURATION tag does (3.029 s for 3.0 s of sound; an MP4's edit list
+  hides it).
+- Code: `_common.runner._CONTAINER_ENCODERS` (`.flv`), `_common.probe._packet_ends()` and its use in
+  `probe()`. Tests: `test_an_flv_output_of_b_frame_video_is_refused_before_ffmpeg_runs`,
+  `test_nut_flv_and_mpegts_stream_lengths_are_read_from_their_packets`, and the capability guard
+  `test_guards.CapabilityGuard.test_every_output_container_is_refused_or_reads_back_after_a_seek`.
+## After 4.19.0 — the items of #696 closed here
+
+- **`audio.py --tempo` ends on FFmpeg 8.0.1.** The chain that never ended there was fit.py's
+  `-af` form (above, "the millisecond in fit.py"). `audio.py` runs `atempo` and then
+  `conform_to_length()` (`aformat,apad=whole_len=N,atrim=end_sample=N,atrim=end=T`) inside
+  `-filter_complex`, after `amix` when there is a music bed, and with `-shortest`. An outside
+  contributor ran it on 8.0.1 (Linux arm64, 2026-11-22): `--tempo 1.25 --music` returned in 1.25 s
+  with 115,200 samples, 0.5x and 2x with 288,000 and 72,000. CI's `ubuntu-latest` job is Ubuntu
+  26.04's FFmpeg 8.0.1 (`.github/workflows/ci.yml`), and it runs
+  `test_audio_tempo_under_a_music_bed_ends_on_the_sample`, the same three runs with those counts,
+  and `test_audio_tempo_keeps_the_pitch_and_length_samples_is_exact` (atempo then
+  `conform_filter`). fit.py's retimed track stays at atempo's length, as decided there.
+- **A test fixture draws from no unseeded random source.** `anoisesrc`, `life`, `cellauto`,
+  `sierpinski` and `gradients` pick a new seed each run unless given `seed=` (two `anoisesrc` runs
+  measured different on 6.1.1). Every one in `tests/` and `demos/` has a seed now. `noise` (a fixed
+  default seed) and the expression `random(1)` in the variable-frame-rate fixture are not chance:
+  `random()` is a linear congruential generator whose state starts at 0, and two runs of the VFR
+  fixture's `select` kept the same frames. `os.urandom` in a batch-key test became fixed bytes.
+  Test: `test_no_fixture_draws_from_an_unseeded_random_source_696`, which reads every file under
+  `tests/` and `demos/`.
+- **`color.py --retag`'s `dropped_non_av_streams` speaks for subtitle and data streams only**
+  (#539, re-checked on 4.19). The fallback re-encode writes one audio track, as every tool does; the
+  second one it leaves out is the `audio_tracks_dropped` warning and its notes line, which the
+  result writer adds for every tool. The field says only whether a subtitle or data stream was
+  left out, as its contract entry says, so a subtitle that survives the re-encode is not reported
+  as dropped. Still not changed: the re-encode's last rung drops subtitles and data together.
+  Test: `test_color_retag_fallback_keeps_extra_audio_and_subtitles_when_it_can`, which now
+  checks the field against the subtitles alone and the warning against the audio tracks.
+- **An RGB layer on the ProRes line is made YUV in the main picture's matrix** (#470). On
+  `--codec prores` `rgb_chain_to_bt709()` returned nothing, so `overlay --image`'s RGBA still met
+  an 8-bit main in overlay's `format=auto`, which composited the whole picture in RGB: C03028
+  tagged BT.709 came out of the ProRes as Y/Cb/Cr 356/413/771 (10-bit) for 320/440/768 away from
+  the logo, and an untagged one as 316/440/769. The layer is converted with the main's own matrix
+  (an untagged one read as BT.709, as every encoder line here reads it) and range, so the main is
+  only widened to 10 bits. A 10-bit main was already composited at 10 bits (`overlay_format`); its
+  still now gets the same matrix instead of swscale's BT.601. The same helper converts the emoji
+  PNGs of `caption.py` and `graphics.py` on that line (not measured here: no emoji assets on this
+  machine). Not changed: an alpha line, an HDR line, an RGB main. Code:
+  `decision.rgb_chain_to_bt709()`. Test: `test_an_rgba_still_on_the_prores_line_leaves_an_8_bit_main_alone`.
+- **A seek into MPEG-TS or MPEG-PS starts `seek_margin()` early** (#696). Those demuxers seek by
+  timestamp onto whatever packet is there; they do not go back to a keyframe. So an input `-ss`
+  lands inside a GOP, and nothing decodes before the next keyframe. On a `.ts`, `.m2ts`, `.mts` or
+  `.mpg` with one keyframe, `look.py --at`, `--compare` and the contact sheet wrote nothing
+  (`kind: output`), and `cut.py --accurate` wrote a file with no picture (`verified: false`). With
+  a keyframe every 2 s, `look.py --at 3` showed the frame at 4 s, and `cut.py --accurate --start
+  3.2` started on another frame with `verified: true` (18 dB against the frame asked for). The
+  review page's stills were missing, and `cropdetect.py --motion-centre` measured 3 of 15 windows,
+  saying nothing. `decision.seek_margin(meta, t)` is the one place that knows this: 10 s
+  (`TIMESTAMP_SEEK_MARGIN`) on those demuxers, else `SEEK_MARGIN` (1 s) where cut, sync and fit
+  already used it. The decode drops the margin: an output `-ss`, a `trim` (look), or a `select` on
+  the file's own clock (the contact sheet). `look.py --at` and `--compare` take at least the 1 s margin
+  on every container (10 s on MPEG-TS and MPEG-PS), which also covers an MP4 seek that lands on a keyframe after its time. The contact
+  sheet, the review page's stills and the analysis decodes (`probe.seek_args`: cropdetect's
+  windows, its motion centre, fit's crop check, `scenes.py --shots`) take the 10 s margin on
+  those demuxers only, so their MP4 commands are
+  unchanged. A GOP longer than 10 s still decodes nothing before its next keyframe. Where the
+  decode of the picture alone counts from (the file's start, as a cut does) is #766, below.
+  Tests: `TimestampSeekTests` (`.ts`, `.m2ts`, `.mts`,
+  `.mpg` and an MP4 control, one keyframe: look's frame against the decoded one, compare, sheet,
+  the cut's first frame).
+## After 4.17.0 — when a word is said: scenes.py --find (#692)
+
+- **`scenes.py --find TEXT --words FILE` reads the words file `cut.py --words` reads, with the same
+  reader** (`_common/words.py` `read_word_list`), so a word without a timing refuses the file
+  (`kind: input`) for the reason #449 gave: the indices count every word, and a dropped word would shift
+  them. Each match carries `words: [first, last]`, and `cut.py --words FILE --word-segments FIRST-LAST`
+  cuts exactly the span `--find` returned (`transcript` equals `[start, end]`).
+- **No `--transcribe` here.** The indices only mean something against a file the caller keeps and gives
+  to `cut.py`; a transcription made inside this run and not kept could be searched but not cut by index,
+  and a second transcription for the cut may split the words differently. The caller makes the words
+  file once and passes it to both.
+- **Matching is on the words, normalised, never inside one.** NFKC (full and half width), then
+  `normalise_filler_token` (case-folded, punctuation removed except an apostrophe or hyphen inside a
+  word). A phrase matches consecutive words whose letters, joined, are its letters; a match starts and
+  ends on a word, so `sale` is not found in `sales`. Joining without spaces is what finds a phrase in a
+  script without spaces, where the engine splits a word into tokens; there, a token that begins a longer
+  word is found too, because nothing in the file marks where the word ends. Matches do not overlap.
+- **Not said is an answer**: `status: completed`, `matches: []`, a `notes` line. `--nth N` past the
+  count is the same answer, with `count` saying how many there were.
+- **The times are the words' own.** No margin, onset or frame grid is applied: "right after X" is the
+  match's `end`, and a margin or a measured onset is `cut.py`'s (`--margin-*`, `--onset-search`).
+  `confidence` is the lowest `probability` of the matched words, and `null` when any of them has none
+  (whisper.cpp's full JSON is read for words but its token scores are not); never a guessed number.
+- **`--find` runs nothing else.** It is a question about the transcript, so no scene detection runs and
+  the flags that shape or write the scene measurement (`--highlights`, `--edl`, `--target`, `--sheet`,
+  `--beats`, `--shots`, `--audio-peaks`, `--speech`) are refused alongside it rather than ignored. The input
+  is still probed, so an unusable input is refused as in every other `scenes.py` run.
+- **"When X appears" has no search** and gets none: the agent looks with `look.py --tiles` (SKILL.md's row).
+- Code: `_common/words.py` (`find_said`, `_said`; `_words_from_transcript` keeps a word's `probability`
+  as `confidence`), `scenes.py` (`find_run`). Tests: `SceneFindTests` (tests/test_editing.py):
+  `test_a_word_said_twice_a_phrase_once_and_the_words_own_times`,
+  `test_not_said_is_an_answer_and_no_timings_is_refused`, `test_the_indices_cut_the_span_it_found`.

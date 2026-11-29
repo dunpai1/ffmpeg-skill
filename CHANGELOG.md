@@ -6,6 +6,154 @@
 
 (nothing yet)
 
+## 4.28.0
+
+_Automated release: version and notes generated from pull requests merged since 4.27.0._
+
+### Added
+
+- A local, opt-in record of how the tools are used (#689). Off by default: `FFMPEG_SKILL_USAGE_LOG=1`
+  (or an absolute file path) makes every tool run append one JSON line to
+  `~/.local/state/ffmpeg-skill/usage.jsonl` (`$XDG_STATE_HOME`; `%LOCALAPPDATA%` on Windows) holding
+  exactly the tool, the skill version, `completed` or `failed`, the failure's `error.kind` and
+  `error.reason`, the names of the options given, the seconds the run took and the FFmpeg major
+  version. Never an option's value, a path, a file name or text; nothing leaves the machine.
+  `_contract.py doctor --usage` prints the counts as JSON. A log path that is not absolute, is outside
+  `FFMPEG_SKILL_ROOTS`, is one of the run's files or cannot be written is a warning on stderr, never a
+  failed run. PRIVACY.md says what is written, where, and how to delete it.
+
+### Changed
+
+- **A new design decision is a file in `docs/design-decisions.d/`**, one per decision, so two open
+  PRs no longer conflict at the end of `docs/design-decisions.md` and in its contents list. The
+  file keeps its sections and points to the directory; the site builds the directory's page from
+  the files. `.github/scripts/move_decisions.py` converts a branch that appended a section.
+- feat: a local, opt-in record of how the tools are used (#689) (#781)
+- docs: one file per design decision in docs/design-decisions.d/ (#814)
+
+Closes: #689
+
+## 4.27.0
+
+_Automated release: version and notes generated from pull requests merged since 4.26.5._
+
+### Added
+
+- `scenes.py --find "TEXT" --words words.json [--nth N]` says when a word or phrase is said, from the words file `cut.py --words` reads: `find.matches` holds each time's `text`, `start`, `end` (the words' own times), `confidence` and `words` (the indices `cut.py --word-segments` takes). Case, punctuation and full/half width are set aside; not said is `completed` with no match and a note; a word without timing refuses the file (#692).
+- feat: scenes.py --find says when a word or phrase is said (#692) (#782)
+
+Closes: #692
+
+## 4.26.5
+
+_Automated release: version and notes generated from pull requests merged since 4.26.4._
+
+### Fixed
+
+- A frame grab or a seek into an MPEG-TS (`.ts`, `.m2ts`, `.mts`) or MPEG-PS (`.mpg`) file starts
+  far enough before its time to decode from a keyframe: `look.py --at`, `--compare` and the contact
+  sheet no longer fail with "not written" or show the next keyframe's picture, `cut.py --accurate`
+  no longer loses the picture or starts on another frame, and the review page's stills and
+  `cropdetect.py`'s readings are no longer missing (#696).
+- `fit.py --duration --method trim --from-center` with `--fade-in` or `--fade-out` draws the fades
+  on the frames it delivers: they ran inside the margin its seek drops, so the fade-in was lost and
+  the fade-out darkened the middle and left the rest black (#696).
+- `cropdetect.py` on an MPEG-TS file no longer reads the bars of the stretch before a window (#696).
+- `overlay.py --image --codec prores` on an 8-bit source leaves the main picture as it was: the
+  still is made YUV in the source's matrix instead of the whole picture going through RGB (#696).
+- fix: a seek into MPEG-TS or MPEG-PS decodes from a keyframe, and a still on the ProRes line leaves the main picture alone (#696) (#778)
+
+## 4.26.4
+
+_Automated release: version and notes generated from pull requests merged since 4.26.3._
+
+### Fixed
+
+- An `.avi`, `.wmv` or `.asf` output of an H.264/HEVC encode, or of a stream copy of B-frame video
+  from another container, is refused before ffmpeg runs (`kind: input`, reason
+  `output_container_codecs`), dry runs included (#754). These containers store no presentation time
+  for B-frames, so a reader that seeks, `ffmpeg -ss 0` included, could decode no picture from the
+  file: `cut`, `cut --accurate`, `export`, `loop` and `loudness` completed with `verified: false`,
+  and the other tools said `verified: true` for the same video. Name a `.mp4`, `.mov` or `.mkv` output.
+  An `.mpg`/`.mpeg` output of an AAC encode is refused the same way: MPEG-PS takes no AAC, and every
+  re-encoding tool failed in the muxer after the encode started.
+  The `.mxf` refusal's reason now says what a read-back shows: MXF stores B-frame H.264 without its
+  reorder, so a read-back loses a frame (it said the muxer rejected the dts).
+- An `.flv` output of an H.264/HEVC encode, or of a stream copy of B-frame video from another
+  container, is refused before ffmpeg runs (`kind: input`, reason `output_container_codecs`), dry
+  runs included (#762). With B-frames a seek to the file's start fails, so `ffmpeg -ss 0` decoded no
+  picture from it, while 23 of the 26 single-input tools said `verified: true`. Name a `.mp4`,
+  `.mov` or `.mkv` output; a copy of an FLV into FLV is still written.
+- A NUT, FLV or MPEG-TS (`.ts`, `.m2ts`, `.mts`) stream's length is read from where its last
+  packets end (#762). NUT and FLV state none, so `loudness.py` said "the output reports no
+  duration" for a good NUT and `loop.py` read 6.061 s for 6.0. MPEG-TS states the sound's from a
+  timestamp several AAC frames before its end, so a stream copy `cut.py` into `.ts` read 1.259 s of
+  sound for 1.536 s and said `verified: false`.
+- fix: refuse FLV outputs of B-frame video and read NUT, FLV and MPEG-TS lengths from packets (#762) (#774)
+
+## 4.26.3
+
+_Automated release: version and notes generated from pull requests merged since 4.26.2._
+
+### Fixed
+
+- An `.avi`, `.wmv` or `.asf` output of an H.264/HEVC encode, or of a stream copy of B-frame video
+  from another container, is refused before ffmpeg runs (`kind: input`, reason
+  `output_container_codecs`), dry runs included (#754). These containers store no presentation time
+  for B-frames, so a reader that seeks, `ffmpeg -ss 0` included, could decode no picture from the
+  file: `cut`, `cut --accurate`, `export`, `loop` and `loudness` completed with `verified: false`,
+  and the other tools said `verified: true` for the same video. Name a `.mp4`, `.mov` or `.mkv` output.
+  An `.mpg`/`.mpeg` output of an AAC encode is refused the same way: MPEG-PS takes no AAC, and every
+  re-encoding tool failed in the muxer after the encode started.
+  The `.mxf` refusal's reason now says what a read-back shows: MXF stores B-frame H.264 without its
+  reorder, so a read-back loses a frame (it said the muxer rejected the dts).
+- fix: refuse AVI/ASF outputs of B-frame video and correct the MXF reason (#754) (#771)
+
+## 4.26.2
+
+_Automated release: version and notes generated from pull requests merged since 4.26.1._
+
+### Fixed
+
+- **Windows CI installs FFmpeg 9.1.0 in place of 9.0.2, and three tests no longer rest on what a build does not promise (#659).** The time-outs on 9.1 were the AAC coder fixed in #660. `multicam --switch energy`'s test used two cameras that shared no sound, so the alignment put one 6 s late and the late picks were a tie that the encoder decided; its cameras now hear one scene. The loudness sync test's beeps measured a range of 0.1 LU, beside loudnorm's rule that a range of 0 is always dynamic; two of its beeps are now 6 dB down. `waveform.py`'s whole-argv test now expects the AAC coder the runner names from 9.1 on. The loop test allows half a frame when 9.1's AAC leaves the fixture 12 ms longer than a whole number of frames, as an MPEG-PS's repeats already do.
+- **On FFmpeg 9.1 and later every AAC track is written with `-aac_coder fast` (#659).** 9.1's encoder never returned on some mono sound with `twoloop`, the coder 4.3.0 named, as well as with its new default: `fit.py --method speed` to 0.91x and `speedramp.py` at 2x ran past 900 s. `fast` ended on every case measured. Older builds are unchanged, and a command that names a coder keeps it.
+- fix: on FFmpeg 9.1 the AAC coder named is fast; Windows CI on 9.1.0, and tests no longer rest on what a build does not promise (#659) (#779)
+
+## 4.26.1
+
+_Automated release: version and notes generated from pull requests merged since 4.26.0._
+
+### Changed
+
+- SKILL.md keeps only the request rows whose command is not the obvious one (80 rows to 35; 220
+  lines to 175, 19.6 KB to 14.8 KB). Every request, with its variants, is in
+  `references/requests.md`, which SKILL.md points to and which names every tool; the contract's
+  per-tool `examples` take a tool's rows from there when SKILL.md's table does not name it. The
+  SKILL.md ceiling is now 180 lines and 16,000 bytes, so the table cannot grow back (#687).
+- refactor: SKILL.md keeps only the rows a model needs (#687) (#777)
+
+Closes: #687
+
+## 4.26.0
+
+_Automated release: version and notes generated from pull requests merged since 4.25.0._
+
+### Changed
+
+- **`join.py` joins end to end by default (#681).** The default transition was a 0.5 s `fade`, so
+  "join these" wrote a file 0.5 s shorter per boundary than the clips together, with the two clips
+  blended across each cut. The default is now `--transition none`: the join is the clips' summed
+  length, and `expected_duration` says so. This changes what an existing call without
+  `--transition` writes. **To keep the old output, pass `--transition fade`** (with `--duration`
+  for another length; 0.5 s is still its default). `--duration` with no transition is now refused
+  (`kind: input`, the hint names `--transition fade`): with no `--transition` it was the length of
+  the default crossfade, and with `--transition none` it was ignored. `render.py` projects are unchanged: a project's
+  `transition` is still a 0.5 s fade unless it says otherwise, and render.py passes it to join.py
+  by name.
+- feat!: join.py joins without a crossfade by default (#681) (#780)
+
+Closes: #681
+
 ## 4.25.0
 
 _Automated release: version and notes generated from pull requests merged since 4.24.0._

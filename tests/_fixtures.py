@@ -115,8 +115,10 @@ _install_test_isolation()
 # The host's own defaults must not reach the suite (every tool subprocess inherits os.environ):
 # FFMPEG_SKILL_ASR_ENGINE, FFMPEG_SKILL_ASR_MODEL or a PARAKEET_* setting would change which speech
 # engine or model a --transcribe test drives, or where parakeet-mlx writes. Tests that exercise those
-# opt in with an explicit env.
-for _k in ("FFMPEG_SKILL_ASR_ENGINE", "FFMPEG_SKILL_ASR_MODEL", "PARAKEET_MODEL", "PARAKEET_CPP_MODEL", "PARAKEET_OUTPUT_TEMPLATE"):
+# opt in with an explicit env. FFMPEG_SKILL_USAGE_LOG would append every test's runs to the host's
+# own usage record (#689); its tests set it to a file of their own.
+for _k in ("FFMPEG_SKILL_ASR_ENGINE", "FFMPEG_SKILL_ASR_MODEL", "PARAKEET_MODEL", "PARAKEET_CPP_MODEL", "PARAKEET_OUTPUT_TEMPLATE",
+           "FFMPEG_SKILL_USAGE_LOG"):
     os.environ.pop(_k, None)
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(HERE))
@@ -424,6 +426,22 @@ def stretches(values, test):
     return out
 
 
+def aac_track_samples(path):
+    """The samples an AAC track holds after its 1024-sample priming, the way the build states its
+    end: a short last packet (6.1), a short one that also states the samples dropped from its
+    frame (9.0), or a full last packet whose end only the MP4 edit list trims (9.1, #659; measured
+    on gyan.dev's 9.1 with twoloop, fast and the default coder alike). The packets give the count
+    on the first two and the decoder, which reads the edit list, on the third, so the written
+    length is the smaller of the two: a track too long or too short is that in both."""
+    packets = json.loads(sh("ffprobe", "-v", "error", "-ignore_editlist", "1", "-select_streams", "a:0", "-show_entries",
+                            "packet=duration:packet_side_data=discard_padding", "-of", "json", path).stdout)["packets"]
+    by_packets = sum(min(int(p["duration"]), 1024 - sum(int(s.get("discard_padding", 0)) for s in p.get("side_data_list", [])))
+                     for p in packets) - 1024
+    pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"],
+                         capture_output=True, check=True).stdout
+    return min(by_packets, len(pcm) // 2)
+
+
 def pcm_of(command, path, channels=1):
     """The samples a result's last command writes, as one array of 16-bit values: the command is
     run again with PCM in place of AAC (an AAC frame smears an edge over 1024 samples)."""
@@ -431,8 +449,12 @@ def pcm_of(command, path, channels=1):
     import shlex
     cmd = shlex.split(command)
     at = cmd.index("aac")
-    assert (cmd[at - 1], cmd[at + 1]) == ("-c:a", "-b:a"), cmd
-    cmd[at:at + 3], cmd[-1] = ["pcm_s16le"], str(path)
+    assert cmd[at - 1] == "-c:a", cmd
+    end = at + 1
+    if cmd[end:end + 1] == ["-aac_coder"]:  # named on FFmpeg 9.1 and later (#659): it goes with the AAC
+        end += 2
+    assert cmd[end] == "-b:a", cmd
+    cmd[at:end + 2], cmd[-1] = ["pcm_s16le"], str(path)
     sh(*cmd)
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", str(channels), "-f", "s16le", "-"],
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
@@ -685,6 +707,8 @@ class MediaFixtures(unittest.TestCase):
 
         # --- "real world" material: VFR, rotated phone clip, 5.1 audio, 10-bit HDR10 HEVC, long drifting pair
         cls.vfr = SHARED_OUT / "vfr.mp4"
+        # random(1) is seeded: its state (variable 1) starts at 0, so one FFmpeg version keeps the same
+        # frames on every run (#696); the generator itself changed between versions (6.1 vs 8.0)
         sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30", "-f", "lavfi", "-i", f"aevalsrc='{TONES}':s=48000",
            "-t", "12", "-vf", "select='gt(random(1)\\,0.3)'", "-fps_mode", "vfr",
@@ -754,7 +778,7 @@ class MediaFixtures(unittest.TestCase):
         clip = SHARED_OUT / "no_beats.mp4"
         if not clip.exists():
             sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-               "-f", "lavfi", "-i", "anoisesrc=amplitude=0.002:r=48000",
+               "-f", "lavfi", "-i", "anoisesrc=amplitude=0.002:r=48000:seed=1",
                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30",
                "-t", "12", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
                "-c:a", "aac", clip)
