@@ -565,10 +565,25 @@ def _teach(ap: "argparse.ArgumentParser", message: str = "") -> str:
             words[-1] += "=" + b
         else:
             words.append(b)
-    if fix.get(""):
+    if fix.get("") and _parses(ap, words):
         # a POSIX shell's single quotes mean nothing to cmd.exe, and a Windows path needs no quoting there
         tips += "\ntry: " + (subprocess.list2cmdline if os.name == "nt" else shlex.join)(["python3", sys.argv[0]] + words)
     return tips
+
+
+def _parses(ap: "argparse.ArgumentParser", words: List[str]) -> bool:
+    """Whether this parser takes the corrected line, so `try:` never prints a command that fails its own usage
+    check (#676): `--soft` given as `--mode`, which needs a value, or `--size 1920x1080` as `--width`, a number."""
+    def stop(message: str) -> None:
+        raise ValueError(message)
+    saved, ap.error = ap.error, stop  # type: ignore[method-assign]
+    try:
+        ap.parse_args(words)
+    except (ValueError, SystemExit):
+        return False
+    finally:
+        ap.error = saved  # type: ignore[method-assign]
+    return True
 
 
 _OTHER_WORDS = {"strong": "high", "heavy": "high", "max": "high", "weak": "low", "light": "low", "mild": "low", "mid": "medium", "normal": "medium", "moderate": "medium"}
@@ -618,7 +633,7 @@ def add_common(ap: "argparse.ArgumentParser", codec: bool = True) -> None:
         g.add_argument("--quality", type=int, default=ap._defaults["crf"], metavar="N",
                        help="encoder quality on the CRF scale (default %(default)s; lower = better; 18 visually lossless for x264/x265, up to 63 for av1); ignored by prores")
     if (codec and "crf" in ap._defaults) or not codec:
-        _add_hw_flags(g, "encode on the GPU with Apple VideoToolbox (h264/hevc/prores; Apple Silicon only): several times faster, "
+        _add_hw_flags(g, "encode on the GPU (Apple Silicon: VideoToolbox; elsewhere NVENC, SDR h264/hevc): several times faster, "
                          "larger files at the same quality; falls back to the CPU encoder, reported, where it cannot apply"
                          + ("" if codec else ". The only way to put a delivery preset on the GPU: $FFMPEG_SKILL_HW does not apply here"),
                       "encode on the CPU (x264/x265/SVT-AV1/prores_ks) even when $FFMPEG_SKILL_HW=1")
@@ -933,7 +948,26 @@ def _kept_fields() -> Dict[str, Any]:
     return {"output": out} if out else {}
 
 
-_STOPPING = {"signal": None}
+_STOPPING: Dict[str, Any] = {"signal": None, "held": 0}
+_LOCKS: List["_OutputLock"] = []  # the output locks this process holds (registered once made)
+
+
+# In the main thread, a SIGINT/SIGTERM that arrives in the block is handled when the block ends.
+# A stop between a child's start and _watch() did not stop the child, which wrote on; one inside
+# an output lock's creation or removal left the lock (#465: a verify.py step stopped by --timeout
+# while export.py was making its lock, on a slow macOS runner).
+@contextlib.contextmanager
+def _signals_held() -> Any:
+    import threading
+    main = threading.current_thread() is threading.main_thread()
+    _STOPPING["held"] += main
+    try:
+        yield
+    finally:
+        _STOPPING["held"] -= main
+        if main and not _STOPPING["held"] and _STOPPING.get("pending") is not None:
+            handler, signum = _STOPPING.pop("pending")  # _on_signal, or batch.py's own handler
+            handler(signum, None)
 
 
 def _on_signal(signum: int, frame: Any) -> None:
@@ -945,9 +979,14 @@ def _on_signal(signum: int, frame: Any) -> None:
         # lock and its takeover file beside the output (#510). The parent's SIGKILL after
         # STOP_GRACE still ends a cleanup that hangs.
         return
+    if _STOPPING["held"]:
+        _STOPPING["pending"] = (_on_signal, signum)
+        return
     _STOPPING["signal"] = signum
     name = {getattr(_signal, "SIGINT", None): "SIGINT", getattr(_signal, "SIGTERM", None): "SIGTERM"}.get(signum, str(signum))
     stop_children()
+    for lock in list(_LOCKS):
+        lock.__exit__()  # here: a stop held to the end of a lock's __enter__ unwinds through no with block
     die(f"interrupted by {name}: the running command was stopped and its partial output removed; {kept_clause()}",
         code=128 + signum, kind="interrupted", **_kept_fields())
 
@@ -1068,20 +1107,21 @@ def _fail(cmd: Sequence[str], returncode: int, stderr: str, ctx: "Optional[Conte
     what, extra = str(cmd[0]), {}
     enc = video_encoder_of(cmd) if ctx.hw or ctx.hw_auto else None
     if enc:
-        on_gpu = enc.endswith("_videotoolbox")
+        on_gpu = gpu_family(enc)
+        gpu = on_gpu or next((gpu_family(a) for vt, _ in ctx.hw_swaps for a in vt if gpu_family(a)), "VideoToolbox")
         why = videotoolbox_failure(stderr) if on_gpu else None
         if not on_gpu and retried:
-            what += f" (video encoder {enc}, the CPU retry after VideoToolbox refused the job)"
+            what += f" (video encoder {enc}, the CPU retry after {gpu} refused the job)"
         elif on_gpu and why is None:
-            what += f" (video encoder {enc}; not retried on the CPU: ffmpeg reported no VideoToolbox error)"
+            what += f" (video encoder {enc}; not retried on the CPU: ffmpeg reported no {gpu} error)"
         else:
             what += f" (video encoder {enc})"
         report = hw_report(ctx, enc)
         if on_gpu:
             report["notes"].append(
-                "the VideoToolbox encode failed and was not retried on the CPU: " +
+                f"the {gpu} encode failed and was not retried on the CPU: " +
                 ("ffmpeg reported no encoder-open or compression-session error, so the cause is not the GPU (see the message)"
-                 if why is None else f"VideoToolbox refused it ({why}) and no CPU encoder line was recorded to retry with"))
+                 if why is None else f"{gpu} refused it ({why}) and no CPU encoder line was recorded to retry with"))
         extra = {"encoder": enc, "hw": report}
     for path in (p for arg in (*shape_of(cmd).inputs, str(cmd[-1])) for p in (arg, os.path.basename(arg)) if diagnostic is None and p not in ("", "-") and classify_ffmpeg_failure(p)):
         stderr = re.sub(r"(?m)(^|(?:file|input|output|for|to) ['\"]?)" + re.escape(path) + r"(?=['\"]|:|\.(?:\s|$))", r"\1<path>", stderr)
@@ -1090,6 +1130,11 @@ def _fail(cmd: Sequence[str], returncode: int, stderr: str, ctx: "Optional[Conte
         extra["hint"] = cls[1]
     die(f"command {'reported an error despite exit 0' if returncode == 0 else f'failed ({returncode})'}: {what}\n{tail}", code=1, kind="ffmpeg", ctx=ctx, ffmpeg_returncode=returncode,
         error_extra={"reason": cls[0], "details": cls[2]} if cls else None, **extra)
+
+
+def gpu_family(enc: Optional[str]) -> Optional[str]:
+    """The GPU encoder family --hw ran `enc` on (VideoToolbox on Apple Silicon, NVENC off macOS: #694), else None."""
+    return {"videotoolbox": "VideoToolbox", "nvenc": "NVENC"}.get(str(enc or "").rpartition("_")[2])
 
 
 def video_encoder_of(cmd: Sequence[str]) -> Optional[str]:
@@ -1355,7 +1400,9 @@ def _check_output_path(cmd: Sequence[str]) -> None:
                f"output {output!r} would be opened by ffmpeg as a URL, not as a local file; pass a plain path "
                "(a local name containing a colon works as ./name)", path=output, scheme=output.split(":", 1)[0].lower())
     refuse_outside_roots(output, "output")
-    if re.search(r"\.(m3u8?|mpd)$|%0?\d*d[^/\\]*\.(png|jpe?g|bmp|tiff?|webp|dpx|exr|tga|p[pg]m|jp2)$", output, re.I) and "-update" not in cmd:
+    # a numbered pattern may write only into a folder this run made itself (export.py --preset png-sequence's stage)
+    if re.search(r"\.(m3u8?|mpd)$|%0?\d*d[^/\\]*\.(png|jpe?g|bmp|tiff?|webp|dpx|exr|tga|p[pg]m|jp2)$", output, re.I) and "-update" not in cmd \
+            and os.path.realpath(os.path.dirname(os.path.abspath(output))) not in STATE.written:
         # a playlist or a numbered pattern makes ffmpeg write files it names itself (out0.ts,
         # frame001.png): no guard here has seen them, and -y replaced the ones that existed (#562)
         refuse("input", "output_extension_unsupported",
@@ -1763,7 +1810,7 @@ def _check_build_components(cmd: Sequence[str]) -> None:
     run found out after its earlier commands had run. Read from the command as built, so every tool
     and every route to an encoder (an HDR source kept as HEVC, --codec, a preset) is covered.
     Only output options are read (a -c:v before an -i picks a decoder), and an encoder only for a
-    stream kind the output keeps: not one -an/-vn/-sn drops or no input file carries. A VideoToolbox encoder is
+    stream kind the output keeps: not one -an/-vn/-sn drops or no input file carries. A --hw (GPU) encoder is
     left to --hw's own checks and its CPU retry, a -filter_complex_script and a lavfi input are not
     parsed, and a list that could not be read refuses nothing."""
     last_input = max((i for i, tok in enumerate(cmd[:-1]) if tok == "-i"), default=-1)
@@ -1776,7 +1823,7 @@ def _check_build_components(cmd: Sequence[str]) -> None:
         m = _ENCODER_OPTION_RE.match(tok)
         if tok in _GRAPH_OPTIONS:
             filters += [n for n in graph_filter_names(value) if n not in filters]
-        elif i > last_input and m and value != "copy" and not value.endswith("_videotoolbox"):
+        elif i > last_input and m and value != "copy" and not gpu_family(value):
             if value not in encoders:
                 encoders.append(value)
             streams.setdefault(value, set()).add(m.group(1) or m.group(2))
@@ -1979,6 +2026,13 @@ class _OutputLock:
         self.path = os.path.join(d, f".{base}.ffskill-lock")
 
     def __enter__(self) -> "_OutputLock":
+        # a stop waits for the lock to be made and registered, then removes it (_on_signal): one
+        # between the lock's creation and the with block left it (#465)
+        with _signals_held():
+            _LOCKS.append(self._acquire())
+        return self
+
+    def _acquire(self) -> "_OutputLock":
         if not self.path:
             return self
         try:
@@ -2160,6 +2214,12 @@ class _OutputLock:
         record_fallback(f"took over the stale output lock {self.path}: {why}", "stale_lock_taken_over", **details)
 
     def __exit__(self, *exc: Any) -> None:
+        with _signals_held():  # a stop during the removal waits for its end (#465)
+            self._release()
+            if self in _LOCKS:
+                _LOCKS.remove(self)
+
+    def _release(self) -> None:
         """Remove this run's own lock, inside the takeover section: a holder past its deadline
         whose lock another run is taking over, or has taken over, never removes that run's lock
         by its name. On POSIX the lock at the name is removed only when it is still this run's
@@ -2692,7 +2752,7 @@ HW_FORCED_ENV = "_FFMPEG_SKILL_HW_EXPLICIT"
 
 def add_hw_orchestrator_args(ap: "argparse.ArgumentParser") -> None:
     """--hw / --no-hw on a tool that runs other tools (render.py, batch.py) and encodes nothing itself."""
-    _add_hw_flags(ap, "run every stage's encode on Apple VideoToolbox, the final delivery export included (Apple Silicon; "
+    _add_hw_flags(ap, "run every stage's encode on the GPU (VideoToolbox on Apple Silicon, NVENC off macOS), the final delivery export included ("
                       "falls back to the CPU, reported, where it cannot apply). Without it, $FFMPEG_SKILL_HW=1 still "
                       "puts the intermediate stages on the GPU and leaves the delivery export on the CPU",
                   "every stage on the CPU encoders, whatever $FFMPEG_SKILL_HW says")
@@ -2758,9 +2818,14 @@ def apple_silicon() -> bool:
 #    property ... Output will be encoded using a supported profile/level combination", the
 #    frames_before/frames_after/entropy/realtime/pixel-aspect properties), which a job that fails
 #    for another reason (a full disk: "Error submitting a packet to the muxer") can still carry.
-_VT_ENCODER_RE = re.compile(r"(?:h264|hevc|prores)_videotoolbox")
-_VT_OWN_CONTEXT_RE = re.compile(r"\[(?:h264|hevc|prores)_videotoolbox @ [^\]]*\]")
-_VT_SESSION_RE = re.compile(r"create compression session|prepare encoder|encode frame|encoding frame", re.I)
+# NVENC (#694, Har150n's patch) is read the same way: its open failure names h264_nvenc/hevc_nvenc, and
+# its own context says why ("Cannot load libcuda.so.1", "Driver does not support the required nvenc
+# API version", "OpenEncodeSessionEx failed", "No capable devices found"): a build lists it on a
+# machine whose driver or GPU then refuses every job.
+_VT_ENCODER_RE = re.compile(r"(?:h264|hevc|prores)_videotoolbox|(?:h264|hevc)_nvenc")
+_VT_OWN_CONTEXT_RE = re.compile(r"\[(?:(?:h264|hevc|prores)_videotoolbox|(?:h264|hevc)_nvenc) @ [^\]]*\]")
+_VT_SESSION_RE = re.compile(r"create compression session|prepare encoder|encode frame|encoding frame|nvenc API version|"
+                            r"OpenEncodeSessionEx failed|No capable devices found|Cannot load libcuda", re.I)
 # the encoder's own ERROR-level lines that do not fail the encode (listed above)
 _VT_NONFATAL_RE = re.compile(r"profile/level|entropy|frames_before|frames_after|realtime|pixel aspect|aspect ratio", re.I)
 _STREAM_CONTEXT_RE = re.compile(r"\[[a-z]ost#\d+:\d+")
@@ -2911,7 +2976,7 @@ def run(cmd: Sequence[str], *, quiet: bool = False, check: bool = True, ctx: "Op
                 # after that must not carry a note about it).
                 why = videotoolbox_failure(proc.stderr or "")
                 if why is not None:
-                    reason = f"VideoToolbox refused the encode: {why}"
+                    reason = f"{gpu_family(video_encoder_of(tried)) or 'VideoToolbox'} refused the encode: {why}"
                     # said before the retry, without a claim about its outcome: a retry that never
                     # returns (a timeout exits from inside _execute) leaves this line, which is true
                     _set_refusal_note(ctx, reason, "; retrying on the CPU encoder")
@@ -3251,8 +3316,9 @@ def run_tool(argv: Sequence[str], *, per_call: Optional[float] = None,
     # its own stdin, never ours: under the MCP server ours is the client's JSON-RPC pipe, and on
     # Windows a Python child that inherited it did not finish exiting while the client held it open,
     # so the answer to tools/call was written only when the client hung up (#664)
-    child = subprocess.Popen([sys.executable] + list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env)
-    _watch(child, [])  # a sibling script removes its own partial output; there is none of ours to clean
+    with _signals_held():  # watched before a stop is handled: an unwatched one ran on, writing (#465)
+        child = subprocess.Popen([sys.executable] + list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env)
+        _watch(child, [])  # a sibling script removes its own partial output; there is none of ours to clean
     if on_start is not None:
         on_start(child)
     report = on_progress
@@ -3571,9 +3637,10 @@ def child_kwargs() -> Dict[str, Any]:
 def _run_captured(cmd: List[str]) -> subprocess.CompletedProcess:
     """Plain run with stdout/stderr captured."""
     limit = _limit_for(cmd)
-    child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                             **child_kwargs())
-    _watch(child, cmd)
+    with _signals_held():  # watched before a stop is handled (#465)
+        child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                                 **child_kwargs())
+        _watch(child, cmd)
     try:
         out, err = child.communicate(timeout=limit)
     except subprocess.TimeoutExpired:
@@ -3608,9 +3675,10 @@ def _run_with_progress(cmd: List[str]) -> subprocess.CompletedProcess:
     full = cmd[:1] + ["-progress", "pipe:1", "-nostats"] + cmd[1:]
     t0 = time.time()
     limit = _limit_for(cmd)
-    proc = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                            **child_kwargs())
-    _watch(proc, cmd)
+    with _signals_held():  # watched before a stop is handled (#465)
+        proc = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                                **child_kwargs())
+        _watch(proc, cmd)
     assert proc.stdout is not None and proc.stderr is not None
     lines: "queue.Queue[Optional[str]]" = queue.Queue()
     err_chunks: List[str] = []

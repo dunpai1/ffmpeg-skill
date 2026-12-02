@@ -26,7 +26,7 @@ The contract is derived from the code that runs, not maintained beside it:
 | Field | Meaning | Changes when |
 |---|---|---|
 | `contract_version` | shape of this document (`2.0`) | a key is renamed, removed or changes meaning |
-| `skill.version` | the npm / package.json version (`4.28.0`) | any release |
+| `skill.version` | the npm / package.json version (`4.39.0`) | any release |
 
 A release that adds a tool or a flag keeps `contract_version`; a breaking change to the
 ToolSpec shape bumps it. Consumers pin on `contract_version` and read `skill.version`
@@ -112,7 +112,9 @@ FFmpeg 5.x** (`since: 2.14.0`), were settled by 3.0.0 and moved to `removed`
 (`removed_in: 3.0.0`). The 2.x warning lines are gone with them. From 4.20.2 to 4.22.0 it listed `overlay.py --emoji-assets`,
 `--emoji-scale` and `--emoji-max` (the beta rule): overlay draws text with drawtext and never read them, so
 each parsed, did nothing and said so with the warning `deprecated_option` (#749); 4.22.3 removes them, and
-overlay.py now refuses them as unknown options. 3.0.0 requires Python 3.10+ and
+overlay.py now refuses them as unknown options. Since 4.38.0 it lists **running on Python 3.10**
+(`removed_in: 5.0.0`, #838): a 3.10 interpreter keeps working through 4.x, and `doctor` and the `npx`
+installer print one warning line naming Python 3.11+. 3.0.0 requires Python 3.10+ and
 FFmpeg 6.1+: every tool refuses an `ffmpeg`/`ffprobe` whose version it can read as older than 6.1
 (`kind: missing_tool`, `error.reason: ffmpeg_unsupported`; a git or vendor build whose version is
 unreadable is not refused), `doctor` names an unsupported Python or FFmpeg in `unsupported` and
@@ -193,7 +195,7 @@ removes a tool, a flag or an output key.
   "deprecated": [],
   "removed": [{"what": "...", "since": "1.10.0", "replacement": "...", "removed_in": "2.0.0", "where": "cli | json | mcp | behaviour"},
               {"what": "running on FFmpeg 5.x (the requirements.ffmpeg floor)", "since": "2.14.0", "replacement": "FFmpeg 6.1 or later; ...", "removed_in": "3.0.0", "where": "behaviour"}],
-  "skill": {"id": "ffmpeg-skill", "version": "4.28.0", "execution_mode": "local", "kind": "execution",
+  "skill": {"id": "ffmpeg-skill", "version": "4.39.0", "execution_mode": "local", "kind": "execution",
             "entrypoints": {"cli": "...", "mcp": "...", "contract": "...", "doctor": "..."},
             "not_provided": ["AI reasoning", "decisions", "production plans", "project IR", "approvals", "network access", "transcription engine"]},
   "requirements": {"python": ">=3.10 (standard library only)", "ffmpeg": ">=6.1", "ffprobe": ">=6.1"},
@@ -395,7 +397,8 @@ so on). `export.py` refuses `--codec`: its presets decide the codec.
 `render.py` and `batch.py` take them for every stage they run. They are two booleans in the
 input schema (`hw`, `no_hw`; MCP sends `--hw` for `hw: true` and `--no-hw` for `no_hw: true`),
 mutually exclusive. `--hw` moves an h264/hevc/prores encode to Apple VideoToolbox (Apple Silicon
-only; AV1 stays on the CPU); `--no-hw` keeps it on the CPU even when `FFMPEG_SKILL_HW=1` makes the
+only; AV1 stays on the CPU), and off macOS an SDR h264/hevc encode to NVIDIA NVENC when
+`ffmpeg -encoders` lists `h264_nvenc`/`hevc_nvenc` (#694; otherwise it stays on the CPU with a note); `--no-hw` keeps it on the CPU even when `FFMPEG_SKILL_HW=1` makes the
 GPU this machine's default. Neither changes anything for a caller that passes neither on a
 machine without the variable, with one exception: on a build whose `ffmpeg -encoders` has no
 `libx264` (or no `libx265`) but has the matching VideoToolbox encoder, on Apple Silicon, an H.264
@@ -525,10 +528,10 @@ gives you:
 | `environment_dependent` | verify, cropdetect |
 
 The hints describe the CPU encoders. Under `--hw`, or `FFMPEG_SKILL_HW=1` on the machine, a tool
-that encodes video runs VideoToolbox, whose bytes are not promised identical from run to run:
+that encodes video runs VideoToolbox or NVENC, whose bytes are not promised identical from run to run:
 treat such a result as `content_equivalent` at best. That includes `background`, whose hint stays
 `bit_exact` within 2.x. The variable belongs to the machine, so the same flags can give x264 bytes
-on one machine and VideoToolbox bytes on another; `encoder` in the result says which.
+on one machine and GPU bytes on another; `encoder` in the result says which.
 
 ## `provides`
 
@@ -801,11 +804,12 @@ encode, which this introspection never runs). No tool declares or requires a GPU
 `gpu_encoders` never affects `ok` or any tool's `usable` (`covered_by`, above, is the one place a
 VideoToolbox encoder counts, and only for a libx264/libx265 the build lacks). `--hw` (and
 `FFMPEG_SKILL_HW=1`, which `export.py`'s delivery presets ignore) puts h264/hevc/prores encodes on
-VideoToolbox on Apple Silicon only, never by default (a build without libx264/libx265 excepted). A job VideoToolbox refuses (the encoder could
+VideoToolbox on Apple Silicon only, and off macOS SDR h264/hevc encodes on NVENC where the build lists it, never by default (a build without libx264/libx265 excepted). A job VideoToolbox or NVENC refuses (the encoder could
 not open, or its compression session failed) is re-encoded on the CPU and said so in the result's
 `hw.fallback`/`hw.notes`; any other failure is not retried. When `FFMPEG_SKILL_HW=1` rather than `--hw` chose the GPU and the GPU ran,
 `hw.notes` also says so, with the file-size cost and `--no-hw` as the remedy for a final
-deliverable. `doctor`'s `hw` field is `{platform_ok, default_on}` — normalised
+deliverable. `doctor`'s `hw` field is `{platform_ok, default_on}` (`platform_ok` off macOS: the build lists
+`h264_nvenc` or `hevc_nvenc`, which does not prove the driver takes a job) — normalised
 booleans, never the environment value.
 
 `doctor`'s `fonts` field reports whether the default drawtext font (`caption.py`'s
@@ -996,6 +1000,46 @@ indices `cut.py --word-segments` takes. A run with `--find` measures nothing els
 is `status: completed` with `matches: []` and a note; a words file with an untimed word is refused,
 `kind: input`.
 
+`audio.py --gain-envelope FILE` / `--gain-point T=DB` (#808) adds `gain_envelope`: `{points, interpolation, target,
+first_t, last_t, measured}` and, in a real run of the main track where the envelope alone changes its level
+(`measured: true`), a verification step `gain_envelope`: `{tolerance: 0.5, windows: [{start, end, expected_db,
+measured_db, ok}], ok}` (`reason: not_measured`, `ok: false` when no window could be read). A dry run, a bed
+(`--gain-envelope-target music|effects`) and a run that changes the level some other way too have `measured: false`
+and no step. Refused before ffmpeg runs, kind `input`: `gain_envelope_invalid`, `gain_envelope_order`,
+`gain_envelope_range`, `gain_envelope_past_end`, `gain_envelope_conflict`.
+
+`audio.py --limit --limit-mode true-peak` (#806) adds `limiter`: `{mode: "true-peak", ceiling_dbtp,
+oversample: 4}` (absent in the default `sample` mode, which is unchanged), and, in a real run, a
+verification step `true_peak`: `{expected: the ceiling, measured: the written audio's true peak in dBTP, tolerance: 0.1,
+ok}` (`reason: not_measured`, `ok: false` when it could not be read; `reason: silent`, `measured: null`
+for digital silence). A dry run shows the plan and measures nothing.
+
+`loudness.py --measure-only --bands GRID` and `--stereo-width` (#805) add `bands` and `stereo_width`
+beside the unchanged `measured`: the average level per octave or third-octave band (unweighted dBFS,
+over the blocks a gate keeps, edges as used) and the L/R correlation and side-to-mid ratio. A level
+or a width that could not be measured is `null` with a note, never a number; `decode_passes` says
+how many decodes the block took (1; the `measured` pass is another). Details in `references/scripts.md`.
+
+`audio.py --eq BAND` / `--eq-file FILE` / `--eq-max-gain DB` (#804) is a typed parametric EQ on the main track
+(after `--voice`, before `--gain` and the dynamics; refused beside `--track`). A band is `TYPE:FREQ[:GAIN][:q=Q][:order=1|2]`,
+TYPE `peak`, `lowshelf`, `highshelf`, `highpass` or `lowpass`, or an object `{type, freq_hz, gain_db, q, order}` in a
+`{"bands": [...]}` file; a curve file is `{"grid": "octave" | "third_octave", "gains_db": {centre: dB}}`. Ranges: frequency
+20 Hz..min(20 kHz, 0.45 x the rate the bands run at, the track's or `--sample-rate` when that is lower), gain -24..+24 dB,
+Q 0.1..20, at most 31 bands; each is refused before ffmpeg runs, a dry run included, as `eq_out_of_range` (never clamped),
+an unreadable band as `eq_band_invalid`, a gain beyond `--eq-max-gain` (either sign; a curve is held to it as asked and as
+applied) as `eq_over_max_gain`, a centre the grid lacks as `eq_grid_centre`, a bad file as `eq_file_invalid`, and
+`--eq` with `--eq-file` (or `--eq-max-gain` with neither) as `eq_flags`. The result adds `eq`: the bands applied, in order,
+`{type, freq_hz, gain_db, q[, order][, target_db]}` (`gain_db` null for a pass band; a dry run lists the plan), and for a curve
+`eq_curve: {grid, q, max_fit_error_db}`. A band that can raise the level adds, in a real run, the verification step `eq_peak`:
+`{expected: "below -0.01 dBFS", measured: the written audio's sample peak, ok}`, `ok: false` with `reason: clipped` when the
+peak is at full scale, `not_measured` when it could not be read, `silent` for digital silence.
+
+`audio.py --pan`, `--music-pan` and `--effects-pan` (#809) add `pan`: one entry per panned source keyed by
+its flag, `{position, law, mode, gains_db: {left, right}}` (absent without a pan). `mode` is `place` for a mono
+source written as stereo and `balance` for a stereo source (each side kept in its channel, the far side
+lowered by the law); `gains_db` is null for a side the pan silences. The refusal reasons are `pan_range`,
+`pan_conflict` and `pan_channels`, all `kind: input`.
+
 Per-tool keys added in 1.18.0, all additive:
 
 | key | tool | what it holds |
@@ -1018,7 +1062,7 @@ Per-tool keys added after 2.2.2, all additive:
 | `short_segments`, `duplicates` | `join.py` (every run) | warnings, never refusals, and the join command is unchanged: `short_segments: [{index, path, duration}]` names each measured input shorter than 2 frames at the join's fps (an audio-only join: shorter than 0.05 s); `duplicates: [{path, indices}]` names a path (compared resolved) listed more than once — repeating a clip can be intended. `[]` when none; each non-empty one adds a `notes` line |
 | `silent` | `waveform.py` (video mode) | `true` when the input audio's whole-file peak is at or below `--silence-threshold` (default -50 dBFS), which draws a flat line; `--on-silent warn` (default) renders it anyway with a `notes` line, `fail` refuses (`kind: input`) before ffmpeg runs. `false` when audible, `null` under `--dry-run` (nothing measured). `verified` is unaffected |
 | `encode`, `preview` (unreleased, #576) | every re-encoding tool, `export.py`, `render.py`, `batch.py`'s rows | `encode`: the settings the last video encode ran with, read off its command line as `encoder` is (absent when nothing encoded video): `{codec, crf, preset, hw, policy}`, `crf` and `preset` `null` where the encoder takes none (ProRes, VideoToolbox, whose `-q:v` is in `commands`), `policy` `{locked, applied}` (the keys `FFMPEG_SKILL_ENCODE` set for this tool's own flags, the call not giving them) or `null` when the variable is unset. Two runs whose `encode` differs drifted. `preview: true` when `--fast` made the output a preview (absent otherwise): it is not a final |
-| `encoder`, `hw`, `notes` | every re-encoding tool, `export.py`, `render.py`, `batch.py` (and its rows), `waveform.py` | `encoder`: the video encoder the last command ran (after any GPU→CPU fallback; under `--dry-run`, the planned one), `copy` for a stream copy; absent when no command encoded video. A tool that runs other tools reports its stages': `render.py` its stages and an executed plan's tool, `waveform.py` the title/caption stage that writes its file (its `commands` include that stage's). `hw` is present when VideoToolbox was asked for (`--hw`, `FFMPEG_SKILL_HW=1`, or a stage or `batch.py` item that reported it), on `export.py` when `FFMPEG_SKILL_HW=1` is set but its delivery preset does not take it, and when an encode ran on VideoToolbox because the build has no `libx264`/`libx265`: `{requested, source: flag\|env\|auto, used, fallback, notes}`. `requested` says whether this run's encodes were asked onto VideoToolbox (`false` for that export, and for `source: "auto"`, where nobody asked: `notes` names the missing CPU encoder and the one that ran, and `--no-hw` is not offered as a remedy since there is no CPU encoder to go back to; a job VideoToolbox refuses there is a plain `kind: ffmpeg` failure, not retried), `used` whether the encoder that ran last is VideoToolbox (`null` under `--dry-run`, which ran nothing, and when the tool encoded nothing itself: `batch.py`, whose top-level `hw` gathers its items' `requested`/`source`/`fallback`/`notes` while each `results` row carries the item's own `encoder`, and `hw`/`notes` when VideoToolbox was asked for), `fallback` whether a job VideoToolbox refused was re-encoded on the CPU, and `notes` why. Only a VideoToolbox failure (the encoder could not open, or its compression session failed) is retried on the CPU; any other failure is reported as it happened, once. Every VideoToolbox encode adds a top-level `notes` line: its quality is not CRF-equivalent (`--quality` / a preset's CRF maps to `-q:v` approximately), and `verified` stays what it is for every tool, the measured properties of the output. A `kind: ffmpeg` failure under `--hw` / `FFMPEG_SKILL_HW` carries `encoder` and `hw` for the command that ran last (a stage's, when `render.py`/`waveform.py` re-raise it); when the command itself failed inside the run (not a tool's own check afterwards, such as `cut.py`'s), its message also names that encoder |
+| `encoder`, `hw`, `notes` | every re-encoding tool, `export.py`, `render.py`, `batch.py` (and its rows), `waveform.py` | `encoder`: the video encoder the last command ran (after any GPU→CPU fallback; under `--dry-run`, the planned one), `copy` for a stream copy; absent when no command encoded video. A tool that runs other tools reports its stages': `render.py` its stages and an executed plan's tool, `waveform.py` the title/caption stage that writes its file (its `commands` include that stage's). `hw` is present when the GPU (VideoToolbox; NVENC off macOS) was asked for (`--hw`, `FFMPEG_SKILL_HW=1`, or a stage or `batch.py` item that reported it), on `export.py` when `FFMPEG_SKILL_HW=1` is set but its delivery preset does not take it, and when an encode ran on VideoToolbox because the build has no `libx264`/`libx265`: `{requested, source: flag\|env\|auto, used, fallback, notes}`. `requested` says whether this run's encodes were asked onto VideoToolbox (`false` for that export, and for `source: "auto"`, where nobody asked: `notes` names the missing CPU encoder and the one that ran, and `--no-hw` is not offered as a remedy since there is no CPU encoder to go back to; a job VideoToolbox refuses there is a plain `kind: ffmpeg` failure, not retried), `used` whether the encoder that ran last is a GPU one, VideoToolbox or NVENC (`null` under `--dry-run`, which ran nothing, and when the tool encoded nothing itself: `batch.py`, whose top-level `hw` gathers its items' `requested`/`source`/`fallback`/`notes` while each `results` row carries the item's own `encoder`, and `hw`/`notes` when VideoToolbox was asked for), `fallback` whether a job VideoToolbox refused was re-encoded on the CPU, and `notes` why. Only a VideoToolbox failure (the encoder could not open, or its compression session failed) is retried on the CPU; any other failure is reported as it happened, once. Every VideoToolbox encode adds a top-level `notes` line: its quality is not CRF-equivalent (`--quality` / a preset's CRF maps to `-q:v` approximately), and `verified` stays what it is for every tool, the measured properties of the output. A `kind: ffmpeg` failure under `--hw` / `FFMPEG_SKILL_HW` carries `encoder` and `hw` for the command that ran last (a stage's, when `render.py`/`waveform.py` re-raise it); when the command itself failed inside the run (not a tool's own check afterwards, such as `cut.py`'s), its message also names that encoder |
 | `transcription` | `caption.py --transcribe` (every `--mode`); inside `filler` for `silence.py --filler --transcribe` | `{routing, detected_language?, engine, model, language}`: the engine and model that made the transcript; `language` is the language the engine was told -- the one named (`--language`, `--filler-lang`), else the one auto's detector named -- and, when nothing was named, the language the engine decoded where it reports one (whisper.cpp's word-timing JSON, faster-whisper, openai-whisper's word-timing JSON), else `null`; `detected_language` is present when auto's whisper.cpp detector named one; `routing` says why `--engine auto` chose the engine (`"requested"` for a named engine), ending `, no Parakeet engine transcribed it` when auto chose Parakeet and a Whisper engine made the transcript after every Parakeet engine failed |
 | `reencode_reason`, `segment_precision`, `least_exact_precision`, `start_snapped` | `cut.py` (every run) | `reencode_reason`: why anything was re-encoded, distinct values in first-seen order, `[]` for a clean copy: `requested` (`--accurate`), `codec` (`--codec`), `vfr`, `vfr_inconclusive`, `pcm_container`, `copy_failed`, `stream_lost` (the copy wrote no video or no audio: an MPEG-TS copy whose window holds no video keyframe, #367), `tolerance`, `concat_fallback` (a `--segments` join that could not stay a stream copy, which now also sets `reencoded: true` and `mode: hybrid`; it reported `copy` before). `segment_precision`: each `--segments` segment's precision (`null` for one segment); `least_exact_precision`: the least exact of them, on every run. Since 3.0.0 `precision` is the least exact segment's, equal to `least_exact_precision`, and `keyframe_snapped` equals `start_snapped` (2.x: `precision` was the whole run's, `packet` only when nothing re-encoded, and `keyframe_snapped` was `precision == "packet"`, a stream copy end to end; see "What 3.0 changed"). `start_snapped`: measured, `true` when a copied segment's picture starts more than one frame from its requested start (or its start could not be measured: an unknown start is never claimed exact), `false` when every start is where asked or everything re-encoded, `null` under `--dry-run`. `requested_segments`/`requested_duration` keep their meaning, the request clamped to the media's duration: a segment ended with the video (less than a frame of sound trimmed) shows in `duration_delta_seconds` and a `notes` line |
 | `snapped_segments`, `copy_drift_large`; step `copy_span` | `cut.py` (a stream copy of video) | `snapped_segments`: `[[in, out], ...]`, one pair per segment on the source's clock, where the copy can land, from the source's keyframes: `in` is the keyframe it begins at (the first picture at or after the start when an MP4 edit list hides the pre-roll, so `in` is then the start), `out` the end keyframe of a `--segments` part on B-frame `.mp4`/`.mov`, else the requested end; read it against `requested_start`/`requested_end`/`requested_segments`. `null` for a re-encode, an audio-only copy and `--dry-run`. `verification[]` step `copy_span` holds the written picture's length (the container's, plus 0.05 s, where the format states no stream length) to the sum of the spans, within one frame plus the source's reorder depth per part (`provenance: input_premeasurement`); a miss is `ok: false`, `verified: false`, exit 0, the file kept, with a note suggesting `--accurate`. A copy whose in or out sits more than 0.25 s from the request (half the default `--tolerance`) also adds the warning `copy_drift_large` `{seconds, threshold}`. The older step `cut_total_duration` (a `--segments`/`--remove` copy's total against the request, within `--tolerance`, `provenance: user_specified`) stays beside it, and an audio-only copy has only that one |
@@ -1095,7 +1139,8 @@ Keys added after 3.1.8, additive (delivery masters and versions, #417-#423):
 
 | key | tool | what it holds |
 |---|---|---|
-| `alpha_mode`; `verification[]` steps `codec`, `alpha` | `export.py` alpha presets (`prores4444`, `prores4444xq`, `qtrle`, `vp9-alpha`, `hap-alpha`); `codec` also on `prores` and `dnxhr-*` | `alpha_mode`: `straight` or `premultiplied` (`--alpha-mode`). `codec`: the written codec, profile and pixel format against the preset's. `alpha`: the written file's alpha against the source's frame by frame (the mean alpha of a 64x36 copy of each frame), each within 2 of 255 (`comparison: {ok, paired, worst_delta, worst_frame}`; with a different frame count, a conformed variable-rate source, the mean and the most transparent frame, `paired: false`; `frames: {expected, measured}`, each `{mean, min, frames}`). A source without alpha is refused; a dry run decides on the pixel format and a VP9 stream's `alpha_mode` tag without decoding. A VP9 source is decoded with libvpx-vp9, and these presets stay on the CPU under `--hw` (a note says so) |
+| `alpha_mode`; `verification[]` steps `codec`, `alpha` | `export.py` alpha presets (`prores4444`, `prores4444xq`, `qtrle`, `vp9-alpha`, `hap-alpha`, `png-sequence`); `codec` also on `prores` and `dnxhr-*` | `alpha_mode`: `straight` or `premultiplied` (`--alpha-mode`). `codec`: the written codec, profile and pixel format against the preset's. `alpha`: the written file's alpha against the source's frame by frame (the mean alpha of a 64x36 copy of each frame), each within 2 of 255 (`comparison: {ok, paired, worst_delta, worst_frame}`; with a different frame count, a conformed variable-rate source, the mean and the most transparent frame, `paired: false`; `frames: {expected, measured}`, each `{mean, min, frames}`). A source without alpha is refused; a dry run decides on the pixel format and a VP9 stream's `alpha_mode` tag without decoding. A VP9 source is decoded with libvpx-vp9, and these presets stay on the CPU under `--hw` (a note says so) |
+| `outputs`, `sequence`, `manifest`; step `frames` | `export.py --preset png-sequence` (#841) | `outputs`: the folder of frames (top-level `output` is null). `sequence`: `{frames, rate, start_timecode, pix_fmt, width, height}`. `manifest`: the folder's `manifest.json`, the same fields and `files: [{name, sha256}]`. `frames`: the written frame count against the source's. The frames are `<stem>_000001.png` ..., written into a hidden sibling folder and moved into place after the check; a folder that exists and is not empty is refused (`output_exists`) |
 | `key`, `fill_sha256`; steps `key_fill_pair`, `key_level` | `export.py --preset key-fill` | the key file `{output (<out stem>_key.mov), identity, sha256, timecode}` and the fill's SHA-256. `key_fill_pair`: width, height, frame count, rate and the video streams' lengths equal on both; `key_level`: the key's level against the source's alpha over every frame. Both paths are guarded as outputs (not the input, not an existing file without `--overwrite`); the source's subtitle/data streams are reported in `non_av_streams.dropped` with `reason: key_fill`. `--max-mb` is refused |
 | `versions`, `outputs` | `loudness.py --versions` | one row per target `{target, output, targets, result}` (top-level `output` is null) and the files written; each version's `loudness` and `duration` steps carry `version`, and `verified` holds only when every version met its own target. An empty list is refused; a `--plan` path that is one of the version files is refused (`output_path_taken`) |
 | `crossfade`, `expected_duration`, `seam` | `loop.py` | `crossfade`: the fade in seconds, whole frames; `expected_duration`: the length asked for, checked by the `duration` step within 1.5 frames; `seam`: the first seam measured (`video_step` against `video_typical_step`, `audio_level_step_db`) |
@@ -1194,7 +1239,7 @@ drops or no input file carries) or a filter (`-vf`, `-af`, `-filter:v`, `-filter
 and `details.name` before ffmpeg runs, under `--dry-run` too
 (`_common.runner._check_build_components()`). Not checked: a measurement pass run through
 `run_analysis()` (`loudness.measure()` and its loudnorm filter, for one: a pass that reports its
-own failure carries ffmpeg's `reason` after the run, `ffmpeg_failure_extra()`), a VideoToolbox encoder,
+own failure carries ffmpeg's `reason` after the run, `ffmpeg_failure_extra()`), a VideoToolbox or NVENC encoder,
 a `-filter_complex_script` or lavfi input, an explicit `-map` selection, and any command when the
 list could not be read (that refuses nothing). A tool that copies the
 source's subtitle and data streams retried the whole encode without them after any failure; it

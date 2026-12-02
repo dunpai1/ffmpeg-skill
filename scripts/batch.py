@@ -38,7 +38,7 @@ from _common.runner import (with_flags, ENCODE_ENV, HW_FORCED_ENV, OWNED_ENV, _O
                             owned_identity, stop_children)
 from _common.emit import absorb_stage_hw, audit, note, record_skip, shown, steps_encoder_report, warn
 from _common.decision import NO_DEFAULT_ENCODE_EXT, brand_asset_files, rebase_project_paths
-from _common.runner import parse_json, refuse_outside_roots
+from _common.runner import parse_json, refuse_outside_roots, _STOPPING
 
 HERE = Path(__file__).resolve().parent
 MEDIA_EXT = {e for e in _MEDIA_EXT if e not in (".png", ".jpg", ".jpeg", ".webp")}  # one list (_common); a batch walks media, not stills
@@ -792,11 +792,11 @@ def cached_output_changed(hit: Dict[str, Any], recipe: "Optional[Dict[str, Any]]
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("folder")
-    ap.add_argument("--recipe", required=True, help="batch.json")
-    ap.add_argument("--force", action="store_true", help="ignore the cache and redo everything")
+    ap.add_argument("--recipe", required=True, help="batch.json, the recipe (config) file")
+    ap.add_argument("--force", action="store_true", help="ignore the cache (no cache read) and redo everything")
     ap.add_argument("--watch", type=float, help="keep polling the folder every N seconds")
     ap.add_argument("--jobs", default="1", metavar="N",
-                    help="process N files at once, or 'auto' for min(cpu_count, 4). Capped at "
+                    help="process N files at once (in parallel, N workers), or 'auto' for min(cpu_count, 4). Capped at "
                          "min(N, cpu_count, 8): every item is already an ffmpeg that threads "
                          "across cores, so more than a few contend rather than go faster. "
                          "Default 1, which is 1.16's behaviour exactly.")
@@ -929,6 +929,9 @@ def main() -> int:
             # a second signal while the first one's stop runs (Ctrl-C reaches the whole group, and a
             # parent then sends SIGTERM): raising again broke into the stop or the table, and the
             # exit code became the second signal's (#510 review; runner._on_signal() does the same)
+            return
+        if _STOPPING["held"]:  # a step started and not yet watched: handled once it is (#465)
+            _STOPPING["pending"] = (_interrupt, signum)
             return
         interrupted["signal"] = signum
         _STOP.set()

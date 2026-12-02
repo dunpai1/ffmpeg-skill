@@ -481,6 +481,13 @@ class AnalysisTests(MediaFixtures):
         self.assertEqual(self._rows(silent, "--content")["silence"]["status"], "FAIL")
         r = self._rows(mixed, "--content")
         self.assertEqual((r["black"]["status"], r["silence"]["status"]), ("WARN", "WARN"), r)
+        # the rows say where, so the fix's look.py --at has a time to go to: black from 0 to 1.5 s, silence from 2 s
+        self.assertRegex(r["black"]["value"], r"^25% black: 0\.00-1\.50s$")
+        self.assertRegex(r["silence"]["value"], r"^67% silent: 2\.0\d-6\.00s$")
+        held = re.fullmatch(r"longest (\d+\.\d)s: (\d+\.\d+)-(\d+\.\d+)s", self._rows(part, "--content")["frozen"]["value"])
+        self.assertIsNotNone(held)
+        self.assertAlmostEqual(float(held[2]), 2.0, delta=0.25)
+        self.assertAlmostEqual(float(held[3]), 6.0, delta=0.05)
 
     def test_check_content_flashes_and_first_frame_rows(self):
         """2.23: one frame unlike both neighbours (which match each other) is a flashes WARN with its
@@ -1986,8 +1993,12 @@ class AnalysisTests(MediaFixtures):
         self.assertNotEqual(plain.read_bytes(), marked.read_bytes(), "--safe must mark the frame")
         cmd = [c for c in doc["commands"] if "drawbox" in c]
         self.assertTrue(cmd, doc["commands"])
-        self.assertIn("y=ih*(1-0.22)", cmd[0])
-        self.assertIn("x=iw*(1-0.14)", cmd[0])
+        # the table's own fractions, not numbers restated here: a new measurement moves both
+        sys.path.insert(0, str(SCRIPTS))
+        from _platforms import PLATFORMS
+        safe = PLATFORMS["tiktok"]["safe"]
+        self.assertIn(f"y=ih*(1-{safe['bottom']:g})", cmd[0])
+        self.assertIn(f"x=iw*(1-{safe['right']:g})", cmd[0])
 
     def test_look_guides_outline_broadcast_safe_areas_on_the_preview_only(self):
         """#423: --guides draws action (93 %), title (90 %) and the 4:3 centre cut on the PNG; the
