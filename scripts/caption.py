@@ -47,7 +47,7 @@ from _ass_overlay import (EMOJI_SENTINEL, ass_base_encoding, emoji_placeholder, 
                           strip_srt_markup, reinsert_srt_markup, carry_srt_markup, srt_alignment)
 from _common.emit import refuse  # noqa: E402
 from _common.emoji import emoji_missing_asset_note, emoji_mono_on_colour_note
-from _common import require_filter, emoji_filter_chain, EMOJI_ASSET_HINT, emoji_asset_for, emoji_codepoint_name, emoji_support, resolve_emoji_assets, NO_SPACE_SCRIPTS, char_script, text_width_em, emoji_clusters, has_emoji, detect_script, BIDI_SCRIPTS, STATE, brand_states_font, script_font_for_text, signed_time_arg, brand_caption_style, color_hex, drawn_chain, layer_base_chain, load_brand, overlay_format, rgb_chain_to_bt709, video_args, add_common, apply_common, emit, aac_args, cfr_args, cfr_at_input, with_cfr, default_output, die, escape_filter_path, ffmpeg_base, fmt_smpte_time, info, MissingFpsError, parse_time, probe, run, X264_PRESETS, read_text_or_die, fmt_secs, refuse_existing_outputs, guard_sidecar
+from _common import require_filter, emoji_filter_chain, EMOJI_ASSET_HINT, emoji_asset_for, emoji_codepoint_name, emoji_support, resolve_emoji_assets, NO_SPACE_SCRIPTS, char_script, text_width_em, emoji_clusters, has_emoji, detect_script, BIDI_SCRIPTS, STATE, brand_states_font, script_font_for_text, signed_time_arg, brand_caption_style, color_hex, drawn_chain, layer_base_chain, load_brand, overlay_format, rgb_chain_to_bt709, video_args, add_common, apply_common, emit, aac_args, cfr_args, cfr_at_input, with_cfr, default_output, die, escape_filter_path, ffmpeg_base, fmt_smpte_time, info, MissingFpsError, TimeFieldError, parse_time, probe, run, X264_PRESETS, read_text_or_die, fmt_secs, refuse_existing_outputs, guard_sidecar, fps_value
 # The line breaker, lifted into _common/text.py in 1.16.0 so graphics.py can use the same rules.
 # The ASR bridge and the SRT reader/writer live in _common.asr since 1.17 (silence.py --filler
 # shares them). They stay caption.py's public names -- every caller and test that reached for
@@ -192,6 +192,8 @@ def parse_text_cues(path: str, auto_seconds: float, gap: float, fps: Optional[fl
                 start, end = _cue_time(m.group("a"), fps), _cue_time(m.group("b"), fps)
             except MissingFpsError as e:
                 die(f"cue '{line}': {e} -- pass --fps, or --input's own fps is used automatically when given")
+            except TimeFieldError as e:
+                die(f"cue '{line}': {e}")
             except ValueError as exc:
                 if ";" in m.group("a") or ";" in m.group("b"):
                     die(str(exc))
@@ -1265,7 +1267,7 @@ def main() -> int:
     src.add_argument("--write-srt", help="where to save the generated SRT (default: <text>.srt)")
     src.add_argument("--auto-seconds", type=float, default=3.0, help="duration for cues without timing (default 3)")
     src.add_argument("--gap", type=float, default=0.0, help="gap after auto-timed cues in seconds")
-    src.add_argument("--fps", type=float, default=None,
+    src.add_argument("--fps", type=fps_value, default=None,
                       help="frame rate for SMPTE cues in --text (hh:mm:ss:ff or hh:mm:ss;ff at 29.97 or 59.94); "
                            "defaults to the input video's own fps when --input is given, required otherwise")
     sty = ap.add_argument_group("style (SRT only)")
@@ -1374,17 +1376,17 @@ def main() -> int:
         die(f"{asked} is drawn by the ASS this tool generates from --srt, --text or --transcribe; --ass burns "
             "the file as it is, with the animation and karaoke its own tags give it",
             hint=f"drop {asked.split()[0]}, or pass the cues as --srt/--text and let this tool write the ASS")
-    # a brand's caption.animate is a burn-in default; over --mode mux (soft subtitles) it used
-    # to be applied anyway and then refused as "animation is burn only" -- ignore it there
-    args.animate = args.animate or (bcap.get("animate", "none") if args.brand and args.mode != "mux" else "none")
+    # Brand motion defaults only apply where the tool draws captions. Keep explicit flags
+    # intact so mux mode can still reject an effect the caller has requested.
+    motion_defaults = bcap if args.brand and args.mode != "mux" else {}
+    args.animate = args.animate or motion_defaults.get("animate", "none")
+    args.karaoke = args.karaoke or bool(motion_defaults.get("karaoke"))
     args.highlight_color = color_hex(args.highlight_color or bc.get("primary", "FFD200"))
     args.upcoming_color = color_hex(args.upcoming_color or bc.get("upcoming", "B4B4B4"))
     if args.karaoke_scale <= 0:
         die("--karaoke-scale must be positive")
     if args.brand and bcap.get("bold") and not args.bold:
         args.bold = True
-    if args.brand and bcap.get("karaoke") and not args.karaoke:
-        args.karaoke = True
     if args.brand and brand.get("font_file") and not args.fonts_dir:
         # the brand's face is found in its directory by libass, so a file there that is no font
         # left libass to another face without a word (#510); a soft track (--mode mux) draws nothing,

@@ -1468,6 +1468,32 @@ class PictureTests(MediaFixtures):
         script("caption.py", "--text", self.cues, "--write-srt", srt)
         script("caption.py", self.src, "--srt", srt, "--mode", "mux", "--karaoke", "-o", OUT / "x2.mp4", expect_fail=True)
 
+    def test_caption_mux_ignores_burn_defaults_but_refuses_explicit_karaoke(self):
+        srt = OUT / "mux_brand_cues.srt"
+        srt.write_text("1\n00:00:00,100 --> 00:00:01,500\nHello world\n\n", encoding="utf-8")
+        text = OUT / "mux_brand_cues.txt"
+        text.write_text("0:00.100-0:01.500 Hello world\n", encoding="utf-8")
+        for flag, cues, style in (
+            ("--srt", srt, {"caption": {"animate": "pop", "karaoke": True}}),
+            ("--text", text, {"styles": {"caption": {"karaoke": True}}}),
+        ):
+            with self.subTest(cues=flag):
+                brand = OUT / "mux_brand.json"
+                brand.write_text(json.dumps(style), encoding="utf-8")
+                out = OUT / f"mux_brand_{cues.suffix[1:]}.mp4"
+                args = (self.src, flag, cues, "--brand", brand, "--mode", "mux")
+                doc = json.loads(script("caption.py", *args, "-o", out, "--json").stdout)
+                self.assertEqual(doc["status"], "completed", doc)
+                self.assertEqual(doc["encoder"], "copy")
+                extracted = sh("ffmpeg", "-v", "error", "-i", out, "-map", "0:s:0",
+                               "-f", "srt", "-").stdout
+                self.assertIn("Hello world", extracted)
+                proc = script("caption.py", *args, "--karaoke", "-o", OUT / "mux_explicit_karaoke.mp4",
+                              "--json", expect_fail=True)
+                error = json.loads(proc.stdout)["error"]
+                self.assertEqual(error["kind"], "input")
+                self.assertIn("--mode burn", error["message"])
+
     def test_caption_mux_refuses_an_unrecognized_container(self):
         srt = OUT / "mux_avi_cues.srt"
         script("caption.py", "--text", self.cues, "--write-srt", srt)
@@ -9070,6 +9096,26 @@ class PlacementTests(unittest.TestCase):
         self.assertIn("rendered_placement", doc["unverified"])
         dry = json.loads(script("overlay.py", self.src, "--text", "x", "--dry-run", "--json").stdout)
         self.assertNotIn("placement", dry)
+
+    def test_each_render_is_scanned_once_for_its_background_861(self):
+        """#861: min(dark) and max(light) sat inside a per-byte-value lambda, so a burn scanned every
+        sampled frame 512 times (~37 s of a 41 s caption run). Each render is now read for its
+        background once, however many frames or levels."""
+        sys.path.insert(0, str(SCRIPTS))
+        from _common import placement
+        reads = []
+
+        class Frames(bytes):
+            def __iter__(self):
+                reads.append(1)
+                return super().__iter__()
+        frame = bytearray(64 * 36)
+        frame[36 * 64 // 2 + 10:36 * 64 // 2 + 20] = b"\xff" * 10  # a 10 px line the layer drew
+        renders = iter([Frames(bytes(frame) * 3), Frames(b"\xff" * len(frame) * 3)])
+        with unittest.mock.patch.object(placement, "_render", lambda *a: next(renders)):
+            p = placement.measure_placement(["ffmpeg", "-i", "x", "-vf", "null", "o.mp4"], {}, {"width": 64, "height": 36}, [0.5, 1.0, 1.5])
+        self.assertEqual((p["measured"], p["x"], p["y"], p["width"], p["height"], p["samples"]), (True, 10, 18, 10, 1, 3))
+        self.assertEqual(len(reads), 2)
 
 
 if __name__ == "__main__":

@@ -209,31 +209,7 @@ More requests and the commands behind them: [examples/README.md](examples/README
 
 ## How it works
 
-```mermaid
-flowchart TD
-    U[User request] --> A[AI agent<br/>Claude Code · Cursor · Codex]
-    A -->|reads| S[SKILL.md<br/>workflow, request → tool map, report format]
-    A -->|runs| T[Structured tool<br/>scripts/&lt;name&gt;.py, typed argparse flags]
-    T --> C[Contract<br/>input schema · role · capabilities · verification policy]
-    C --> D[Capability detection<br/>doctor: available / missing / unknown]
-    D --> F[FFmpeg execution<br/>no shell, stream copy when possible]
-    F --> V[Verification<br/>probe · check · look.py contact sheet]
-    V --> R[Structured result<br/>--json: status, output, commands, probe]
-    R --> A
-```
-
-Over MCP the same tools are reached through a transport that holds no tool table of its own:
-
-```mermaid
-flowchart LR
-    M[MCP client<br/>Claude Desktop · Cursor · any client] --> P[mcp/server.py<br/>stdio JSON-RPC]
-    P -->|tools/list| C[Contract-derived ToolSpecs<br/>names · order · inputSchema]
-    P -->|tools/call| T[scripts/&lt;name&gt;.py]
-    C -.derived from.-> K[scripts/_contract.py]
-    T -.described by.-> K
-```
-
-Names, order and `inputSchema` in `tools/list` are translated from each tool's argparse parser at start-up, so a new flag or a new script appears in MCP with no edit to `mcp/`. A test copies the skill, adds, removes and edits a script, and reads `tools/list` again to prove it.
+The agent reads `SKILL.md`, runs a typed FFmpeg tool and checks its structured result. The MCP adapter exposes the same tools from their contract, without its own tool table. See the [execution and MCP diagrams](references/architecture.md).
 
 ## Design principles
 
@@ -252,7 +228,7 @@ These are the rules the skill file gives the agent and the code enforces.
 
 ## Tools
 
-41 public tools, all Python 3.10+ standard library, all with `--help`, `--dry-run`, `--json`, `--plan FILE` (a dry run written as a plan `render.py` executes later), non-zero exit and a reason on stderr on failure. `--json-brief` (1.11.0) prints the same result document trimmed to what a caller acts on — status, output, `verified`, a compact `summary` of the output probe, the tool's own keys and the command count instead of the command lines — for roughly a third of the bytes; `--json` itself is unchanged. Every re-encoding tool except `export.py`, `render.py` and `batch.py` (a preset or the project decides there) takes `--codec h264|hevc|av1|prores` and `--quality N` (1.8) and, with `export.py`, `--hw`/`--no-hw` (Apple VideoToolbox on Apple Silicon, opt-in; see `doctor` below), and every time flag takes seconds, `mm:ss`, `hh:mm:ss.fff` or SMPTE `hh:mm:ss:ff` with an optional `@fps` suffix (1.9).
+41 public tools, all Python 3.10+ standard library, all with `--help`, `--dry-run`, `--json`, `--plan FILE` (a dry run written as a plan `render.py` executes later), non-zero exit and a reason on stderr on failure. `--json-brief` (1.11.0) prints the same result document trimmed to what a caller acts on — status, output, `verified`, a compact `summary` of the output probe, the tool's own keys and the command count instead of the command lines — for roughly a third of the bytes; `--json` itself is unchanged. Every re-encoding tool except `export.py`, `render.py` and `batch.py` (a preset or the project decides there) takes `--codec h264|hevc|av1|prores` and `--quality N` (1.8) and, with `export.py`, `--hw`/`--no-hw` (Apple VideoToolbox on Apple Silicon, opt-in; see `doctor` below), and every time flag except `audio.py --music-start` / `--effects-start` takes seconds, `mm:ss`, `hh:mm:ss.fff` or SMPTE `hh:mm:ss:ff` with an optional `@fps` suffix (1.9); those two flags take numeric seconds only.
 
 **Analysis and inspection**
 
@@ -294,7 +270,7 @@ These are the rules the skill file gives the agent and the code enforces.
 
 | Tool | What it does |
 |---|---|
-| `audio.py` | Voice clean-up chain at three strengths (`--voice light\|medium\|strong`), FFT denoise, typed compressor / limiter / gate, music bed with sidechain ducking (`--duck-amount/-threshold/-attack/-release`), a never-ducked effects bed (`--effects`), `--stereo-widen`, a pan with a stated law (`--pan P`, `--pan-law`, `--music-pan`, `--effects-pan`), fades, 5.1 → stereo, track replacement, extraction (`-o out.wav`), `--audio-stream N`, a tempo change that keeps the pitch (`--tempo`, atempo stages in 0.5–2.0) and an exact length in samples (`--length-samples`), resampling (`--sample-rate`) and one channel by index (`--channel N`), each read back from the output; `--track FILE` (repeatable) with `--track-name` / `--track-lang` writes the input's sound and each file's as separate named, language-tagged audio tracks in a `.mov`, `.mkv` or `.mp4`, each as it is, read back from the output |
+| `audio.py` | Voice clean-up chain at three strengths (`--voice light\|medium\|strong`), FFT denoise, typed compressor / limiter / gate, music bed with sidechain ducking (`--duck-amount/-threshold/-attack/-release`), bed placement in numeric seconds (`--music-start` / `--effects-start`; a non-zero start is sample-aligned when the mix rate is known), a never-ducked effects bed (`--effects`), `--stereo-widen`, a pan with a stated law (`--pan P`, `--pan-law`, `--music-pan`, `--effects-pan`), fades, 5.1 → stereo, track replacement, extraction (`-o out.wav`), `--audio-stream N`, a tempo change that keeps the pitch (`--tempo`, atempo stages in 0.5–2.0) and an exact length in samples (`--length-samples`), resampling (`--sample-rate`) and one channel by index (`--channel N`), each read back from the output; `--track FILE` (repeatable) with `--track-name` / `--track-lang` writes the input's sound and each file's as separate named, language-tagged audio tracks in a `.mov`, `.mkv` or `.mp4`, each as it is, read back from the output |
 | `sync.py` | Offset between two recordings by audio cross-correlation (1 ms, pure Python), clock-drift correction; aligned video or audio out (audio-to-audio only — no lip-sync/face detection); a third or later camera is an additional `more_sources` positional (`sync.py REF A B ...`), the `second` positional itself keeps its name |
 | `loudness.py` | Two-pass EBU R128 `loudnorm` to −14 LUFS / −1 dBTP or any target (`--lra` for the range), video stream-copied; the written file is measured again and re-encoded until it meets `--tp` (lossy encoders overshoot); `--measure-only`; `--versions streaming,ebu-r128,broadcast-jp` (or `LUFS/TP` pairs) writes one file per target from one master, each measured after and listed in `versions` (`output` is null), `verified` only when every version met its own target |
 
@@ -335,7 +311,8 @@ WAV, FLAC, MP3, M4A/AAC, OGG, Opus and Matroska audio (MKA) go through `probe`, 
 - **Join.** `join.py intro.wav episode.m4a outro.wav -o full.flac` resamples every clip to one rate and channel layout and joins them end to end (`--transition fade` crossfades them). Audio and video inputs cannot be mixed in one join.
 - **Sample-accurate trims.** `cut.py talk.wav --start 1.2345 --end 2.3456 --accurate` trims at the sample; the JSON reports `precision` (`packet` for a stream copy, `sample` for PCM / FLAC, `codec_frame` when a lossy encoder frames the audio again, `frame` for video) and the measured `duration_error_ms`. A `.wav` never receives compressed packets.
 - **Typed dynamics.** `audio.py --compress --comp-threshold -20 --comp-ratio 4`, `--limit --limit-ceiling -1`, `--gate --gate-threshold -45`. Each flag is one documented option of FFmpeg's `acompressor`, `alimiter` or `agate`, range-checked before ffmpeg runs; no filter string is accepted from the caller. `--limit --limit-mode true-peak` holds the ceiling in dBTP (the limiter runs at 4x the sample rate) and measures the written file's true peak.
-- **Gain envelope.** `audio.py talk.wav --gain-point 12.0=0 --gain-point 12.2=-6 --gain-point 15.5=-6 --gain-point 15.7=0 -o rode.wav` (or `--gain-envelope env.json`) rides the level over time: a list of (time, dB) points, between them a straight line in dB (`--gain-interpolation linear_amplitude` or `step` for the others), the end values held outside, applied per sample (a point lands on its sample, not on a 1024-sample frame). `--gain-envelope-target music` or `effects` rides a bed before it is mixed. Gain -96..24 dB, times increasing and inside the media, all refused before ffmpeg runs; the result's `gain_envelope` step measures the written level in windows against the envelope.
+- **Placed beds.** `audio.py talk.wav --music bed.wav --music-start 1.25 -o mix.wav` starts a music bed at 1.25 s; `--effects-start` does the same for effects. Both take numeric seconds only. A non-zero start is rounded once when the mix rate is known (an unknown-rate dry run plans an integer-millisecond delay). A start at or after the earliest known of the main sound's end, the output end and the input length the bed is cut to is refused; with none known there is no such check. A copied picture refuses a non-zero start with a late, picture-bearing MPEG-TS/PS `--replace`; extract its sound first.
+- **Gain envelope.** `audio.py talk.wav --gain-point 12.0=0 --gain-point 12.2=-6 --gain-point 15.5=-6 --gain-point 15.7=0 -o rode.wav` (or `--gain-envelope env.json`) rides the level over time: a list of (time, dB) points, between them a straight line in dB (`--gain-interpolation linear_amplitude` or `step` for the others), the end values held outside, applied per sample (a point lands on its sample, not on a 1024-sample frame). `--gain-envelope-target music` or `effects` rides a bed before it is mixed. A bed target without a start keeps #808's output-length bound; with a start, `t` is the bed's own time from where its sound begins and points are bounded by how far the bed is heard (one pass unless music loops, and never past the output's end). Gain -96..24 dB, times increasing and inside the target media, all refused before ffmpeg runs; the result's `gain_envelope` step measures the written level in windows against the envelope.
 - **Typed EQ.** `audio.py mix.wav --eq peak:1000:+3:q=1.0 --eq lowshelf:120:-2 --eq highpass:40 -o eq.wav`, or `--eq-file curve.json --eq-max-gain 6` for a band curve on the octave or third-octave grid. Peak, shelf and pass bands with a frequency, a gain (-24..+24 dB) and a Q, range-checked before ffmpeg runs (`--eq-max-gain` refuses a band, it never clamps), no delay, and the result lists the bands applied; a boost that clips the written file fails the `eq_peak` step.
 - **Loudness.** `loudness.py talk.wav -I -16 --tp -1.5 -o talk.m4a` for podcast levels; `check.py talk.m4a --platform podcast` measures LUFS and true peak and reports the chapter markers and channel count.
 
@@ -862,11 +839,20 @@ Releases are frequent (often several a week). Use the update method that matches
 grep '"version"' ~/.claude/skills/ffmpeg-skill/package.json   # the version installed (Cursor: ~/.cursor/skills, Codex: ~/.agents/skills)
 npm view ffmpeg-skill version                                  # the latest release
 npx ffmpeg-skill@latest setup                                   # install or refresh for each detected agent home; if FFmpeg is missing, may run the system package manager
-npx ffmpeg-skill@latest setup --no-ffmpeg                       # same without a package manager; still runs doctor (nonzero if FFmpeg is missing)
+npx ffmpeg-skill@latest setup --preview                         # list skill destinations and the FFmpeg action; do not install or run doctor
+npx ffmpeg-skill@latest setup --no-ffmpeg                       # install the skill without a package manager; still runs doctor (nonzero if FFmpeg is missing)
 npx ffmpeg-skill@latest --cursor                                # one home agent without setup (also --claude, --codex); skips doctor
 npx ffmpeg-skill@latest --project                               # run from the same project directory
 npx ffmpeg-skill@latest --dir ./my-skills                        # use the same parent directory as before
 ```
+
+On managed machines, start with `setup --preview` to see the selected skill directories and
+the package-manager action, if any. It checks whether `ffmpeg -version` runs but does not
+write skill files, run a package manager, or run `doctor`. Add `--no-ffmpeg` to preview an
+installation that will not use a package manager. `npx` itself can fetch the npm package before
+the preview starts. To check an already installed or unpacked package offline, run
+`node /path/to/ffmpeg-skill/bin/install.js setup --preview`. Once approved, omit `--preview`
+to perform the installation.
 
 For plugin and extension installs:
 
