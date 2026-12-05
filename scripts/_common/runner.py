@@ -2474,6 +2474,40 @@ def _remove_quietly(path: Optional[str]) -> None:
             pass
 
 
+def write_sidecar(path: str, text: str, encoding: str = "utf-8") -> None:
+    """Write `text` to a side file a tool writes itself (an EDL, SRT, chapter list, project, report)
+    as an output is replaced (#696): under the path's output lock, after refuse_changed_output(), so
+    a file another process created or edited there during the run is refused (`kind: input`,
+    `reason: output_exists`) unless --overwrite. An existing target is written in place, keeping
+    its inode, mode, links and any symlink it is; a failed write can leave it cut short. A new one is
+    written to a hidden sibling and installed with os.link(), which refuses a file that appeared
+    meanwhile, so a failed write leaves nothing. The identity this run left -- read after the
+    text is on disk -- is recorded, so the same run may write the file again (#743 review)."""
+    with _OutputLock(path):
+        refuse_changed_output(path)
+        if os.path.exists(path):
+            with open(path, "w", encoding=encoding) as fh:
+                fh.write(text)
+        else:
+            tmp = sibling_temp(path, "side")
+            try:
+                with open(tmp, "x", encoding=encoding) as fh:
+                    fh.write(text)
+                try:
+                    os.link(tmp, path)
+                except FileExistsError:
+                    refuse_changed_output(path)  # recorded absent: refused as output_exists
+                    os.replace(tmp, path)  # only under --overwrite, or a path with no recorded check
+                except OSError:  # a file system without hard links
+                    if os.path.lexists(path):
+                        refuse_changed_output(path)
+                    os.replace(tmp, path)
+            finally:
+                _remove_quietly(tmp)
+    _remember_identity(path)
+    report_committed(path)
+
+
 def replace_checked(tmp: str, final: str) -> None:
     """os.replace(tmp, final) for a file a tool writes itself (a time map, a normalised export):
     under `final`'s output lock, after refuse_changed_output(), which removes `tmp` when it
@@ -4127,6 +4161,18 @@ def with_flags(argv: Sequence[str], flags: Sequence[str]) -> List[str]:
         i = argv.index("--")
         return argv[:i] + list(flags) + argv[i:]
     return argv + list(flags)
+
+
+def refuse_unread(ap: argparse.ArgumentParser, args: argparse.Namespace, reads: Sequence[Tuple[str, bool, str]]) -> None:
+    """3.8.5's rule in one step: an option given away from its default that this call does not read
+    is refused, not dropped. `reads` holds (dest, read, need): whether this call reads `dest`, and
+    what makes a call read it ("with --method trim"). tests/test_guards.py runs every option of
+    every tool against it."""
+    for dest, read, need in reads:
+        if not read and getattr(args, dest, None) != ap.get_default(dest):
+            flag = next((o for a in ap._actions if a.dest == dest for o in a.option_strings if o.startswith("--")), dest)
+            fix = f"add {need[5:]}, or leave {flag} out" if need.startswith("with ") else f"leave {flag} out"
+            die(f"{flag} was given, and it is only read {need}: {fix}", kind="input", hint=fix)
 
 
 BUILD_COMPONENT_REASONS = ("filter_missing", "encoder_missing")

@@ -5039,8 +5039,9 @@ sys.exit(fit.main())
             ("fit", [self.src, "--width", "320", "--height", "320", "--pad-color", "red"], 1, (1, 0), 0),
             ("fit", [self.src, "--width", "320", "--height", "320"], 0, (0, 0), 0),
             ("export", [self.src, "--preset", "reels", "--pad-color", "0x2878C8"], 1, (1, 0), 0),
-            # a GIF has no pad (480 px wide, no height); its untagged source is labelled BT.709 for palettegen (#410)
-            ("export", [self.src, "--preset", "gif", "--pad-color", "red"], 1, (0, 1), 0),
+            # a GIF has no pad (480 px wide, no height), so --pad-color is refused there (#873); its untagged
+            # source is labelled BT.709 for palettegen (#410)
+            ("export", [self.src, "--preset", "gif"], 1, (0, 1), 0),
             ("pad", [self.src, "--start", "1", "--color", "red"], 1, (1, 0), 0),
             ("pad", [self.src, "--start", "1", "--color", "0x101010"], 0, (0, 0), 0),
             ("straighten", [self.src, "--degrees", "2", "--fit", "pad", "--fill-color", "0x00FF00"], 1, (1, 0), 0),
@@ -6174,12 +6175,14 @@ sys.exit(fit.main())
         proc = tool("scenes", victim, "--highlights", "1", "--edl", victim, "--overwrite", "--json", check=False)
         self.assertEqual(json.loads(proc.stdout)["error"]["reason"], "output_is_input")
         self.assertEqual(victim.read_bytes(), before)
-        # a run that does not write the side file is not refused for it
+        # a run that does not write the side file is refused for the missing switch, not as
+        # output_exists, and leaves the file alone (--chapters-out without --auto-chapters, #873)
         old.write_text("keep me\n", encoding="utf-8")
-        for name, args in (("metadata", [self.src, "--title", "t", "--chapters-out", old, "-o", work / "t.mp4"]),):
-            proc = tool(name, *args, "--json", check=False)
-            self.assertEqual(proc.returncode, 0, (name, proc.stdout[-400:], proc.stderr[-400:]))
-            self.assertEqual(old.read_text(encoding="utf-8"), "keep me\n", name)
+        proc = tool("metadata", self.src, "--title", "t", "--chapters-out", old, "-o", work / "t.mp4", "--json", check=False)
+        err = json.loads(proc.stdout)["error"]
+        self.assertEqual((err["kind"], err.get("reason")), ("input", None), err)
+        self.assertIn("--auto-chapters", err["message"])
+        self.assertEqual(old.read_text(encoding="utf-8"), "keep me\n")
         # scenes.py --edl without --highlights writes no EDL, and since the audit's A145 says so
         # instead of completing: refused for the missing --highlights, not as output_exists
         proc = tool("scenes", self.src, "--edl", old, "--json", check=False)
@@ -9436,6 +9439,15 @@ class SilentFallbackTests(unittest.TestCase):
         other = self.tmp / "other.fcpxml"
         other.write_text("<xmeml/>", encoding="utf-8")
         self.assertEqual(tlmod.parse_error(str(other), "fcpxml"), "the root element is <xmeml>, not <fcpxml>")
+        wrong = self.tmp / "wrong.xml"
+        wrong.write_text("<fcpxml/>", encoding="utf-8")
+        self.assertEqual(tlmod.parse_error(str(wrong), "xmeml"), "the root element is <fcpxml>, not <xmeml>")
+        xbomb = self.tmp / "bomb.xml"
+        xbomb.write_text(bomb.read_text(encoding="utf-8").replace("fcpxml", "xmeml"), encoding="utf-8")
+        self.assertIn("entity", tlmod.parse_error(str(xbomb), "xmeml"))
+        xplain = self.tmp / "plain.xml"
+        xplain.write_text('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n<xmeml version="5"/>\n', encoding="utf-8")
+        self.assertIsNone(tlmod.parse_error(str(xplain), "xmeml"))
 
     def test_the_font_drawn_with_is_reported_and_a_substitute_recorded(self):
         """fonts.default_font_file() returned whatever fontconfig (or the Windows Fonts folder)
@@ -11168,6 +11180,56 @@ class OutputChangedDuringRunTests(unittest.TestCase):
                 doc = json.loads(out.getvalue())
                 return doc["error"]["kind"], doc["error"].get("reason")
         return None, None
+
+    def test_a_side_file_is_rechecked_and_written_like_an_output_743(self):
+        """#696/#743: an EDL, SRT, chapter list, project or report a tool writes itself was replaced with a
+        plain open() after guard_sidecar() had checked it, so a file another process put there during the run
+        was overwritten without --overwrite. write_sidecar() rechecks it under the output lock: a file that
+        appeared is refused and left as it was, with no temp beside it; an existing file the check allowed is
+        written in place (same inode and mode), and the identity recorded after the text is on disk lets the
+        same run write it again (#743 review: it was read before the buffer reached the file)."""
+        rn = self.runner
+        new = self.work / "cuts.edl"
+        rn.guard_sidecar(str(new))  # absent when checked
+        new.write_text("someone else's\n", encoding="utf-8")
+        self.assertEqual(self.call(rn.write_sidecar, str(new), "0.00-1.00\n"), ("input", "output_exists"))
+        self.assertEqual(new.read_text(encoding="utf-8"), "someone else's\n")
+        self.assertEqual(sorted(p.name for p in self.work.iterdir()), ["cuts.edl"])
+        fresh = self.work / "fresh.srt"
+        rn.guard_sidecar(str(fresh))
+        self.assertEqual(self.call(rn.write_sidecar, str(fresh), "1\n"), (None, None))
+        self.assertEqual(fresh.read_text(encoding="utf-8"), "1\n")
+        # the same run writes it again, now in place: the identity it recorded is the file with its text
+        self.assertEqual(self.call(rn.write_sidecar, str(fresh), "1\n2\n"), (None, None))
+        self.assertEqual(fresh.read_text(encoding="utf-8"), "1\n2\n")
+        mine = self.work / "mine.json"
+        mine.write_text("{}", encoding="utf-8")
+        os.chmod(mine, 0o600)
+        before = os.stat(mine)
+        _common.STATE.overwrite = True
+        rn.guard_sidecar(str(mine))
+        _common.STATE.overwrite = False
+        rn._remember_identity(str(mine))
+        self.assertEqual(self.call(rn.write_sidecar, str(mine), '{"a": 1}'), (None, None))
+        after = os.stat(mine)
+        # the mode it had (0600 here; Windows has no such modes and reports what it reports both times)
+        self.assertEqual((after.st_ino, after.st_mode & 0o777, mine.read_text(encoding="utf-8")),
+                         (before.st_ino, before.st_mode & 0o777, '{"a": 1}'))
+        self.assertEqual([p.name for p in self.work.iterdir() if p.name.startswith(".")], [])
+
+    def test_every_side_file_a_tool_names_goes_through_write_sidecar_743(self):
+        """The writers of the side files a caller names (#696's list): none writes it with a plain open()."""
+        for tool, plain in (("scenes.py", 'open(args.edl, "w"'), ("multicam.py", 'open(args.edl, "w"'),
+                            ("multicam.py", 'open(args.write_project, "w"'), ("silence.py", 'open(args.edl, "w"'),
+                            ("metadata.py", "Path(args.chapters_out).write_text"), ("metadata.py", "Path(args.description_out).write_text"),
+                            ("render.py", "Path(pack).write_text"), ("render.py", "Path(dest).write_text"),
+                            ("render.py", "Path(args.init).write_text"), ("render.py", "Path(args.write_project).write_text"),
+                            ("verify.py", "Path(args.report).write_text"), ("report.py", "Path(output).write_text"),
+                            ("caption.py", "Path(dst).write_text"), ("caption.py", 'open(path, "w", encoding="utf-8-sig")'),
+                            ("_common/asr.py", 'open(path, "w"')):
+            text = (SCRIPTS / tool).read_text(encoding="utf-8")
+            self.assertNotIn(plain, text, tool)
+            self.assertIn("write_sidecar(", text, tool)
 
     def encode(self, during=None):
         """A stand-in for _execute(): ffmpeg writes `new` to its last argument, then `during` runs."""

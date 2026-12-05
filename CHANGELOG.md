@@ -6,6 +6,35 @@
 
 (nothing yet)
 
+## 4.40.8
+
+_Automated release: version and notes generated from pull requests merged since 4.40.7._
+
+### Fixed
+
+- An option the call does not read is refused instead of dropped (#873): `fit.py --crop-x` without `--fit crop` or `--zoom`, `graphics.py --subtitle` on a template with no subtitle, `caption.py --karaoke-style` without `--karaoke`, `cut.py --snap-tolerance` without `--snap beats`, `metadata.py --scene-threshold` without `--auto-chapters`, and the other options of 16 tools that only one mode reads, each named with what makes a call read it. `silence.py --transcribe` beside `--words` and `redact.py --rect` beside `--x/--y/--width/--height` (or not four numbers) are refused for the same reason: one of the two was dropped.
+- Refuse an option the call does not read, in one shared step (16 tools) (#873)
+
+## 4.40.7
+
+_Automated release: version and notes generated from pull requests merged since 4.40.6._
+
+### Fixed
+
+- A side file a tool writes itself (`scenes.py`/`multicam.py`/`silence.py --edl`, `multicam.py`/`render.py --write-project`, `metadata.py --chapters-out`/`--description-out`, `caption.py --write-srt`/`--write-ass` and its shifted ASS, `render.py --export-timeline`/`--pack`/`--init`, `verify.py --report`, `report.py`'s output) is checked again under its output lock before it is written, as an output is: a file another process created or edited at that path during the run is refused (`kind: input`, `reason: output_exists`) unless `--overwrite`, and left as it was. An existing side file is written in place, keeping its inode, permissions and links (a write that fails part way can leave it cut short); a new one is written beside it and put in place whole (#696; first done by pinewhite in #743).
+- fix: a side file a tool writes itself is rechecked and written like an output (#872)
+- chore(deps): bump sigstore/cosign-installer from 4.1.3 to 4.1.4 (#871)
+- chore(deps): bump softprops/action-gh-release from 3.0.4 to 3.0.5 (#870)
+
+## 4.40.6
+
+_Automated release: version and notes generated from pull requests merged since 4.40.5._
+
+### Added
+
+- `render.py project.json --export-timeline edit.xml` writes Final Cut Pro 7 XML (XMEML) for Premiere Pro and DaVinci Resolve (#849).
+- feat(render): --export-timeline edit.xml writes Final Cut Pro 7 XML (XMEML) for Premiere Pro (#849) (#865)
+
 ## 4.40.5
 
 _Automated release: version and notes generated from pull requests merged since 4.40.4._

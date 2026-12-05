@@ -59,6 +59,7 @@ Examples:
   python3 render.py project.json                 # render
   python3 render.py project.json --dry-run       # show every command without rendering
   python3 render.py project.json --fast          # preview quality
+  python3 render.py project.json --export-timeline edit.xml  # XMEML for Premiere / Resolve
 """
 import argparse
 import difflib
@@ -77,7 +78,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from export import PRESETS, PLATFORM_OF
 from _platforms import PLATFORMS, TP_TOLERANCE_DB, caption_defaults, resolve as resolve_platform
 from loudness import LUFS_TOLERANCE
-from _common import AUDIO_CODECS, guard_sidecar, STATE, add_common, aspect_ratio, display_size, frame_size, brand_caption_style, load_brand, apply_common, child_args, die, emit as _emit, info, option_args, probe, require_tool, run, run_tool, place_output, refuse_output_is_input, refuse_unwritten_output, _check_existing_output, _check_output_path, fingerprint, PLAN_VERSION, ffmpeg_version, X264_PRESETS
+from _common import AUDIO_CODECS, guard_sidecar, write_sidecar, STATE, add_common, aspect_ratio, display_size, frame_size, brand_caption_style, load_brand, apply_common, child_args, die, emit as _emit, info, option_args, probe, require_tool, run, run_tool, place_output, refuse_output_is_input, refuse_unwritten_output, _check_existing_output, fingerprint, PLAN_VERSION, ffmpeg_version, X264_PRESETS
 from _common.runner import refuse_outside_roots, absent_word, path_denied, ENCODE_ENV, HW_ENV, HW_FORCED_ENV, add_hw_orchestrator_args, child_exit_code, found_exe, kept_clause, kept_deliverables, mark_delivered, owned_identity, read_json, refuse_missing_components_first, remember_written, with_flags, kept_output, unwatch_destination, watch_destination, STAGE_ENV
 from _common.emit import absorb_stage, audit, is_output_shape_flag, record_fallback, record_skip, refuse, stderr_records, warn
 from _common.decision import brand_asset_files, rebase_project_paths
@@ -452,7 +453,7 @@ def render_pack(names: List[str], args) -> int:
         if not outdir.is_dir():
             die(f"pack: the output folder {outdir} does not exist, so the table was not written", kind="input",
                 pack=rows, outputs=outputs)
-        Path(pack).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        write_sidecar(pack, "\n".join(lines) + "\n")
     info(("[dry-run] would write " if STATE.dry_run else "wrote ") + pack)
     if failed:
         # a destination that was stopped makes the pack a stopped run: its kind and exit code (124,
@@ -1426,13 +1427,13 @@ def frame_from_preset(frame: Dict[str, Any], export: Dict[str, Any]) -> None:
          "frame_from_export_preset", preset=export["preset"], width=preset["w"], height=preset["h"])
 
 
-def export_timeline(proj: Dict[str, Any], rel, dest: str) -> int:
+def export_timeline(proj: Dict[str, Any], rel, dest: str, project_path: str) -> int:
     """--export-timeline: the project's cut as an editor timeline, nothing rendered (_common.timeline)."""
     from _common import timeline as tlmod
     fmt = tlmod.FORMATS.get(Path(dest).suffix.lower())
     if not fmt:
         die(f"--export-timeline {dest}: unknown timeline format", kind="input",
-            hint="name the file .fcpxml, .edl or .otio")
+            hint="name the file .fcpxml, .xml, .edl or .otio")
     paths = [rel(c["src"]) for c in proj.get("clips") or [] if c.get("src")]
     if (proj.get("audio") or {}).get("music"):
         paths.append(rel(proj["audio"]["music"]))
@@ -1466,16 +1467,18 @@ def export_timeline(proj: Dict[str, Any], rel, dest: str) -> int:
         frame.update({k: fit[k] for k in ("aspect", "fit", "width", "height", "fps") if fit.get(k) is not None})
     try:
         tl = tlmod.build(dict(proj, frame=frame), probes, rel)
+        if isinstance(fit, dict) and fit.get("fps") is not None:
+            tl["rate_source"] = "fit.fps"
         text = tlmod.WRITERS[fmt](tl)  # a writer refuses what its format cannot hold (EDL: 999 events, 24 h)
     except tlmod.TimelineError as exc:
         die(f"--export-timeline: {exc}", kind="input")
     report = tlmod.summary(tl, fmt)
-    _check_output_path(["ffmpeg", dest])
-    _check_existing_output(["ffmpeg", dest])
+    chapter_file = rel(proj["chapters"]) if isinstance(proj.get("chapters"), str) else ""
+    guard_sidecar(dest, project_path, chapter_file, *paths)
     verification: List[Dict[str, Any]] = []
     if not STATE.dry_run:
         try:
-            Path(dest).write_text(text, encoding="utf-8")
+            write_sidecar(dest, text)
         except OSError as exc:
             die(f"cannot write {dest}: {exc}", kind="output")
         verification.append({"step": "parse", "ok": tlmod.parses(dest, fmt)})
@@ -1980,7 +1983,7 @@ def main() -> int:
                     help="start at this stage, taking every earlier one from --cache; refuses if "
                          "one of them is not there")
     ap.add_argument("--export-timeline", metavar="FILE",
-                    help="export an editor timeline (.fcpxml, .edl or .otio) without rendering media. "
+                    help="export an editor timeline (.fcpxml, .xml, .edl or .otio) without rendering media. "
                          "The result lists the project elements omitted by the format.")
     ap.add_argument("--audit-log", metavar="FILE",
                     help="append the audit records of this run (a refused plan, a lock taken over, ...) to FILE as JSON lines; "
@@ -2042,7 +2045,7 @@ def main() -> int:
         return 0
     if args.init:
         guard_sidecar(args.init)
-        Path(args.init).write_text(json.dumps(TEMPLATE, indent=2) + "\n", encoding="utf-8")
+        write_sidecar(args.init, json.dumps(TEMPLATE, indent=2) + "\n")
         info(f"wrote {args.init}; edit clips/src and run: render.py {args.init}")
         # the path alone, or under --json the document every other mode prints (A102)
         emit(args.init, stages=[], check=None)
@@ -2104,7 +2107,7 @@ def main() -> int:
         guard_sidecar(args.write_project, args.project, *[str(where / s) for s in srcs],
                       *project_input_files(proj, lambda p: p if os.path.isabs(str(p)) else str(where / str(p))))
         try:
-            Path(args.write_project).write_text(json.dumps(proj, indent=2) + "\n", encoding="utf-8")
+            write_sidecar(args.write_project, json.dumps(proj, indent=2) + "\n")
         except OSError as exc:
             die(f"cannot write {args.write_project}: {exc}", kind="output")
         info(f"wrote {args.write_project}; edit it and run: render.py {args.write_project}")
@@ -2125,7 +2128,7 @@ def main() -> int:
         die(f"chapters file {absent_word(rel(proj['chapters']))}: {rel(proj['chapters'])}")
 
     if args.export_timeline:
-        return export_timeline(proj, rel, args.export_timeline)
+        return export_timeline(proj, rel, args.export_timeline, args.project)
 
     clips = proj.get("clips") or []
     if not clips:
