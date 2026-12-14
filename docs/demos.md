@@ -675,6 +675,16 @@ python3 scripts/audio.py demos/out/fixtures/motion.mp4 --music demos/out/fixture
 
 **Look for:** The bed drops by 12 dB whenever the speech-like track is active and comes back up in the pauses.
 
+### Music bed placed at an exact time
+
+![Music bed placed at an exact time](demos/bed_start.gif)
+
+```bash
+python3 scripts/audio.py demos/out/fixtures/motion.mp4 --music demos/out/fixtures/music.m4a --music-start 2 --music-volume 0 -o demos/out/bed_start_after.mp4
+```
+
+**Look for:** The added music is absent for the first 2 seconds of the 8-second mix and comes in from there.
+
 ### Faster at the same pitch, to an exact length
 
 ![Faster at the same pitch, to an exact length](demos/tempo_exact_length.gif)
@@ -806,6 +816,7 @@ python3 scripts/proxy.py demos/out/fixtures/mandel.mp4 --width 320 --quality 34 
 ```bash
 python3 scripts/render.py demos/out/fixtures/project.json --fast
 python3 scripts/render.py demos/out/fixtures/project.json --export-timeline demos/out/render_project_timeline.otio
+python3 scripts/render.py demos/out/fixtures/project.json --export-timeline demos/out/render_project_timeline.xml
 ```
 
 **Look for:** Clips, a transition, captions and a title card described as JSON and rendered in one pass.

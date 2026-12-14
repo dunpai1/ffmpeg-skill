@@ -178,10 +178,11 @@ TOOL_META: Dict[str, Dict[str, Any]] = {
                                         {"capability": "filter:deesser", "when": "--voice medium (the default) / --voice strong"},
                                         {"capability": "filter:extrastereo", "when": "--stereo-widen"},
                                         {"capability": "filter:atempo", "when": "--tempo"},
+                                        {"capability": "filter:pan", "when": "--pan / --music-pan / --effects-pan"},
                                         {"capability": AAC, "when": "output extension isn't .wav/.aif/.aiff/.caf/.mp3/.opus/.ogg/.flac/.mka (audio_codec_for()'s default)"}] + AUDIO_OUT,
                   video_required=False, audio_only=True, visual=False, verify=["probe"], produces_artifact=True, idempotency="content_equivalent", deterministic=True),
     "loudness": dict(role="analysis_and_execution", inputs=["video or audio asset"], outputs=["loudness measurement JSON (--measure-only)", "normalised artifact (video copied when the output keeps picture, audio extracted for an audio-only extension)"],
-                     required=FF + ["filter:loudnorm"], optional=[{"capability": AAC, "when": "output extension isn't .wav/.aif/.aiff/.caf/.mp3/.opus/.ogg/.flac/.mka (audio_codec_for()'s default)"}] + AUDIO_OUT,
+                     required=FF + ["filter:loudnorm"], optional=[{"capability": "filter:biquad", "when": "--bands or --stereo-width"}, {"capability": "filter:astats", "when": "--bands or --stereo-width"}, {"capability": "filter:ametadata", "when": "--bands or --stereo-width"}, {"capability": "filter:asetnsamples", "when": "--bands or --stereo-width"}, {"capability": AAC, "when": "output extension isn't .wav/.aif/.aiff/.caf/.mp3/.opus/.ogg/.flac/.mka (audio_codec_for()'s default)"}] + AUDIO_OUT,
                      video_required=False, audio_only=True, visual=False, verify=["probe", "check"], produces_artifact=True, idempotency="content_equivalent", deterministic=True),
     "silence": dict(role="analysis_and_execution", inputs=["video or audio asset"], outputs=["silence list JSON (--list)", "artifact with silences removed", "EDL text (--edl)", "pacing-profile@1 (--extract-profile)", "pacing-cut-plan@1 and verified MKV master or MP4 delivery (--profile)"],
                     required=FF + ["filter:silencedetect"], optional=[{"capability": "encoder:ffv1", "when": "--profile renders a master"},
@@ -232,7 +233,7 @@ TOOL_META: Dict[str, Dict[str, Any]] = {
                  required=FF + ["filter:tile"], optional=[{"capability": "filter:drawtext", "when": "timecode stamps (default; without drawtext the sheet is drawn without them, fallback look_no_drawtext)"},
                                                           {"capability": "filter:drawbox", "when": "--safe NAME (the platform's occluded zones)"}, {"capability": "filter:zscale", "when": "HDR source"}, {"capability": "filter:tonemap", "when": "HDR source"}],
                  video_required=True, audio_only=False, visual=False, verify=[], produces_artifact=True, idempotency="bit_exact", deterministic=True),
-    "render": dict(role="execution", inputs=["project.json (clips, transitions, captions, overlays, audio, loudness, export, check)", "media asset plus --template NAME (a shipped delivery template)"], outputs=["final video artifact", "one artifact per destination plus a pack table (--template all)", "work directory of stage outputs (--keep / --work)", "editor timeline (.fcpxml / .edl / .otio) instead of a render (--export-timeline)"],
+    "render": dict(role="execution", inputs=["project.json (clips, transitions, captions, overlays, audio, loudness, export, check)", "media asset plus --template NAME (a shipped delivery template)"], outputs=["final video artifact", "one artifact per destination plus a pack table (--template all)", "work directory of stage outputs (--keep / --work)", "editor timeline (.fcpxml / .xml / .edl / .otio) instead of a render (--export-timeline)"],
                    required=FF, optional=[{"capability": "delegated", "when": "each stage (and each destination of --template) runs cut / join / fit / caption / graphics / overlay / audio / loudness / export / check with their capabilities"}],
                    video_required=False, audio_only=True, visual=True, verify=["probe", "check", "look"], produces_artifact=True, idempotency="content_equivalent", deterministic=True),
     "batch": dict(role="execution", inputs=["folder of media", "batch.json recipe (steps or a render project)"], outputs=["one artifact per input file in the recipe's output_dir (none for a steps recipe, not a render project, in which no step names {out}: its rows carry written: false)", "content-hash cache"],
@@ -254,11 +255,11 @@ DRY_RUN_ANALYSIS = {
     "probe": "read-only tool; --dry-run changes nothing: ffprobe still runs, and only with --analyze ffmpeg decodes the first 20 s of each video input to sample picture levels",
     "sync": "audio is decoded to find the offset; the aligned output is not written",
     "multicam": "audio is decoded to align the cameras; the switched output is not written",
-    "scenes": "scene and audio-peak measurement runs; --sheet and --edl are not written",
+    "scenes": "scene and audio-peak measurement runs; --sheet and --edl are not written; --find reads only the --words file and answers as a real run does",
     "report": "probe and loudness measurements run (and check.py, with --platform); contact sheets are not drawn under --dry-run (a report_section_dry_run skip); the HTML is not written",
     "cropdetect": "the cropdetect filter runs over the sampled windows to measure bars; this tool never writes a file regardless of --dry-run",
     "silence": "with --profile or --extract-profile, pacing measurements run without publishing any file; otherwise silencedetect runs so the reported silences and keep ranges are real; the cut output is not written. --filler --transcribe also runs the speech engine (its word timings are what the filler spans are planned on), which may download a model on first use; so does --transcribe with --sentence-min-silence or --sentence-margin-tail",
-    "loudness": "the loudnorm measurement pass runs so input_i and the planned pass-2 command are real; the normalised output is not written",
+    "loudness": "the loudnorm measurement pass runs so input_i and the planned pass-2 command are real; the normalised output is not written --measure-only --bands and --stereo-width run their own decode, as a real run does",
     "check": "read-only tool; the loudness measurement (or, when it is skipped, the audio row's volumedetect) and the --content decode run under --dry-run too, so every row is present",
     "stabilize": "vidstabdetect (pass 1, into a temp file) runs; the stabilised output (pass 2) is not written",
     "metadata": "only with --auto-chapters: its silence and scene measurement decodes the input so the proposed chapters are real; otherwise no ffmpeg runs, and the tagged output is never written",
@@ -327,7 +328,7 @@ REENCODE_META: Dict[str, Dict[str, str]] = {
 
 IDEMPOTENCY = {
     "bit_exact": "same inputs and flags give byte-identical output (with the CPU encoders: under --hw / $FFMPEG_SKILL_HW a "
-                 "VideoToolbox encode is content_equivalent at best)",
+                 "VideoToolbox or NVENC encode is content_equivalent at best)",
     "content_equivalent": "same inputs and flags give the same media content; bytes may differ between encoder builds",
     "cached": "re-runs skip inputs whose content hash and recipe are unchanged",
     "environment_dependent": "output includes timings or machine state and differs between runs",
@@ -371,7 +372,7 @@ def _json_type(action: argparse.Action) -> Dict[str, Any]:
         return {"type": "array", "items": {"type": "string"}}
     if action.type is int:
         return {"type": "integer"}
-    if action.type is float:
+    if action.type is float or getattr(action.type, "json_type", None) == "number":
         return {"type": "number"}
     return {"type": "string"}
 
@@ -460,9 +461,25 @@ ERROR_REASONS = {
     "audio_cut_both_flags": "join.py --audio-lead and --audio-lag together: a J-cut and an L-cut are two different cuts",
     "audio_cut_too_long": "join.py --audio-lead/--audio-lag under one frame of the output rate, or not shorter than a clip it takes from",
     "track_container": "audio.py --track with an output that cannot hold several named audio streams: anything but .mov, .mkv or .mp4 (a WAV, FLAC or MP3 holds one stream; FFmpeg's MXF muxer writes no track names or languages and cuts every track to the shortest); details: {output, extension}",
-    "track_rebuilds_sound": "audio.py --track beside a flag that changes the sound (--voice, --gain, --music, --replace, --stereo, --sample-rate, ...): --track writes every track as it is; details: {flags}",
+    "track_rebuilds_sound": "audio.py --track beside a flag that changes the sound (--voice, --gain, --gain-envelope, --music, --replace, --stereo, --sample-rate, ...): --track writes every track as it is; details: {flags}",
     "track_labels": "audio.py: more --track-name or --track-lang values than tracks (the input's own sound is track 0, then each --track); details: {flag, given, tracks}",
+    "pan_range": "audio.py --pan, --music-pan or --effects-pan outside -1..1 (or not a number), or --pan-law other than -3, -4.5, -6 or 0 (#809); details: {flag, value}",
+    "pan_conflict": "audio.py (#809): --pan-law with nothing to pan, --music-pan or --effects-pan with no such bed, --pan beside --mono or --stereo, or --mono beside a bed pan: a pan writes stereo and a layout flag says another; details: {flags}",
+    "pan_channels": "audio.py --pan (or a bed pan) on a track of more than two channels: add --downmix, or pick one with --channel N (a bed of more than two channels is not panned); details: {source, channels}",
     "track_language": "audio.py --track-lang is not an ISO 639-2 code (three lowercase letters); details: {language}",
+    "gain_envelope_invalid": "kind input: audio.py --gain-envelope / --gain-point (#808): the file is not there, not a regular file, not valid JSON or not an object with a non-empty `points` list (at most 10000), a point is not {t, gain_db} of finite numbers, `interpolation` is not linear_db, linear_amplitude or step, or a --gain-point is not T=DB; details: {path}",
+    "gain_envelope_order": "kind input: audio.py --gain-envelope / --gain-point (#808): a time before 0, or not after the point before it (equal times are a jump, accepted with interpolation step only); details: {point, t}",
+    "gain_envelope_range": "kind input: audio.py --gain-envelope / --gain-point (#808): a gain outside -96..24 dB, refused and never clamped; details: {point, gain_db}",
+    "gain_envelope_past_end": "kind input: audio.py --gain-envelope / --gain-point (#808): a point later than the end of the media (10 ms of slack for a container's rounded length); not checked for a dry run's pending input; details: {point, t, duration}",
+    "gain_envelope_conflict": "kind input: audio.py (#808): --gain-envelope together with --gain-point, or with --gain-interpolation (the file holds its own), the envelope with --tempo (which moves the clock its t is on), or --gain-envelope-target music/effects without that --music/--effects bed; details: {flags} or {target, tempo}",
+    "eq_band_invalid": "kind input: audio.py --eq / --eq-file (#804): a band that is not TYPE:FREQ[:GAIN][:q=Q][:order=1|2] with TYPE peak, lowshelf, highshelf, highpass or lowpass (an unknown type or option, a missing or non-numeric frequency, a gain on a pass band or none on a peak or shelf, order on anything but a pass band, order other than 1 or 2, q beside order 1, nan or inf); details: {band}",
+    "eq_out_of_range": "kind input: audio.py --eq / --eq-file (#804): a frequency outside 20 Hz..min(20 kHz, 0.45 x the sample rate the bands run at: the track's, or --sample-rate when lower), a gain outside -24..+24 dB, a Q outside 0.1..20 (not checked for order 1), or more than 31 bands; refused, never clamped; details: {band, field, value, minimum, maximum}",
+    "eq_over_max_gain": "kind input: audio.py --eq-max-gain (#804): a band whose gain, in either direction, is beyond the maximum; for a curve file the requested gains and the gains applied (fitted: neighbouring bands overlap) are both held to it; details: {band, gain_db, max_gain_db}",
+    "eq_grid_centre": "kind input: audio.py --eq-file (#804): a `gains_db` key that is not a centre of the file's grid (octave: 31.5 Hz..16 kHz, third_octave: ISO 266 25 Hz..20 kHz); details: {centre, grid}",
+    "eq_file_invalid": "kind input: audio.py --eq-file (#804): not a regular file that is there (a path an earlier --dry-run stage will write is not refused by a dry run), over 1 MB, not JSON, or neither {grid, gains_db} nor {bands: [...]} (both given, an unknown grid, no gains, no bands); details: {path}",
+    "eq_flags": "kind input: audio.py (#804): --eq with --eq-file (two ways to give one EQ), or --eq-max-gain with neither of them",
+    "crop_path_invalid": "kind input: fit.py --crop-path (#803): the path file is not a regular file that is there, is over 32 MB, is not valid JSON or a detection-skill/reframe@1 / {width, height, points} document, holds no point or more than 100000, or has an entry that is not numeric t, x, y (whole pixels), a time before 0 or earlier than the entry before it (equal times are a jump); details: {path}",
+    "crop_path_window": "kind input: fit.py --crop-path (#803): the window or a point is one the picture cannot take, refused before ffmpeg runs and never clamped: an odd size, x or y (4:2:0), a window outside the displayed frame at some point, a size that is not the --aspect (a side may be 1 px off for evenness), a reframe@1 `frame_size` that is not the input's displayed size, or a window of another size inside a document; details: {path, ...the numbers}",
     "fit_method_required":"fit.py --duration would retime the clip beyond 1.15x in either direction without a method or an explicit slow-motion filter; details: {factor, threshold, source_duration, target_duration}",
     "output_path_taken": "two files one run writes (a side file and the output, or two side files) resolve to the same path, so the second would replace the first; details: {output, other}",
     "output_looks_like_option": "the output starts with '-' (other than '-' for stdout), which ffmpeg would read as an option; ./name writes a file of that name; details: {output}",
@@ -474,7 +491,7 @@ ERROR_REASONS = {
     "output_extension_unsupported": "an output name ffmpeg would split into files it names itself (.m3u8, .m3u, .mpd, or a numbered pattern such as frame%03d.png in an image name: the skill writes one file per -o); or a media output named .wma (from -o or the input's default name) that the run would encode into: the skill has no WMA encoder line and writes .wma only as a stream copy of WMA sound (wmav1, wmav2, wmapro, wmalossless, wmavoice) with no picture; the hint names the audio extensions it writes (.wav, .flac, .mp3, .m4a, .aac, .ogg, .opus, .aif, .aiff, .caf, .mka); refused before ffmpeg runs (loudness.py and silence.py before their measuring pass), dry runs included; details: {output, extension, written}",
     "output_extension_audio_only": "a media output named with an audio-only extension (.wav, .m4a, .mp3, ...: every one the skill reads) whose command encodes a picture, that export.py, metadata.py or render.py would copy a picture into, or given to waveform.py: refused before delivery, dry runs included; name a video container, or extract the sound with cut.py or audio.py; details: {output, extension, encoders (empty for a copy and for waveform.py)}",
     "output_dir_not_writable": "the output's directory is not writable; details: {output, directory}",
-    "output_container_codecs": "a .webm or .mxf output whose command encodes video or sound the container cannot hold (H.264/HEVC, AAC; WebM takes VP8/VP9/AV1 and Opus/Vorbis, MXF MPEG-2/DNxHD and PCM), refused before ffmpeg runs; details: {output, container, encoders}",
+    "output_container_codecs": "a .webm, .mxf, .avi, .wmv, .asf, .flv, .mpg or .mpeg output whose command encodes video or sound the container cannot hold (H.264/HEVC, AAC; WebM takes VP8/VP9/AV1 and Opus/Vorbis, MXF MPEG-2/DNxHD and PCM, MPEG-PS no AAC, AVI/ASF, which store no presentation time for B-frame video, and FLV, whose seek to its start fails with it, no H.264/HEVC nor a stream copy of B-frame video from another container), refused before ffmpeg runs; details: {output, container, encoders}",
     "timemap_path_taken": "silence.py --timemap names the same file as -o, --edl or --plan; details: {timemap, flag, path}",
     "output_locked": "another run holds the output's lock, or is taking a stale one over (why: takeover_in_progress), or a stale lock cannot be taken over safely because the filesystem gives no OS file lock (why: takeover_unavailable: delete it by hand); details: {lock, output, pid, pid_alive, deadline, why}",
     "plan_inputs_changed": "render.py PLAN: a fingerprinted input is missing or changed, or the ordered sequence differs; details: {plan, plan_sha256, checked_at, "
@@ -510,6 +527,7 @@ DIAGNOSTIC_CODES = {
     "output_unlocked": ("warnings", "no output lock could be created and the run went on without one; {lock, output, error}"),
     "lock_deadline_unset": ("warnings", "the lock's deadline (its mtime) could not be set; {lock, error}"),
     "audit_log_unwritable": ("warnings", "an audit record could not be appended; never fails the run; {path, event, error}"),
+    "usage_record_refused": ("warnings", "FFMPEG_SKILL_USAGE_LOG names a file this run does not append to, known before the run: not absolute, outside FFMPEG_SKILL_ROOTS, a path the command line names, or not a regular file; no record is written and the run is unaffected; {why: not_absolute | outside_roots | named_on_command_line | not_a_regular_file}"),
     "plan_unbound_inputs": ("warnings", "render.py PLAN: inputs that did not exist when the plan was made, so were not checked; {paths}"),
     "plan_sequence_unbound": ("warnings", "render.py PLAN: an older sequence plan does not bind the ordered frame list"),
     # the runner
@@ -684,6 +702,7 @@ EMITTED_KEYS: Dict[str, Dict[str, Any]] = {
         "picture": {"type": "object", "description": "after a real run that sized the frame (--aspect, --width or --height): where the picture sits in the frame written, measured, not judged (#519): {measured, x, y, width, height, frame_width, frame_height, frame_share, scale, cropped {left, right, top, bottom}}. ffmpeg runs the frame's own filters (the scale and pad, the blur graph with its background drawn black, or the scale and crop) on one white and one black frame of the source's displayed size and pixel format, ending in the written file's pixel format; the picture is the rectangle where the two differ (no frame of the source is decoded), and frame_width/frame_height are the written file's. frame_share: picture area over frame area (1.0 for --fit crop). scale: the picture's width over the source's displayed width (for --fit crop, the width it was scaled to before the crop); a note says so when it is below 1 and no --width or --height was given. cropped: source pixels --fit crop cut on each side, each axis at its own scale (all 0 otherwise). {measured: false, reason} (and a note) when the measurement gave no frame of the written size. Absent under --dry-run. Whether the subject is in the rectangle is still a look: subject_framing stays in unverified"},
         "crop_check": {"type": "object", "description": "after a real --fit crop with a discarded margin: where the source's luma motion or edge detail sits. {axis: x|y, kept: {start,end} as fractions of that axis, discarded_fraction, motion_outside, detail_outside, centroid, suggested_anchor, samples, basis: luma_motion_proxy, signal: motion|detail|null, verdict: ok|review|unmeasured, review_points: [{source_time, output_time_estimate, signal, motion_outside, detail_outside, centroid, suggested_anchor}]}. Review points are flagged sample seek times; output_time_estimate accounts for trimming and retiming, or is null without a usable time. Review emits crop_content_off_centre. subject_framing stays in unverified."},
         "crop": {"type": "object", "description": "--fit crop with a known source size, in dry-run JSON, saved plans and real results (#581): the window kept, planned from the numbers the crop filter is built from: {x, y, width, height} in the source's displayed pixels (rounded), source_width, source_height, scaled: {x, y, width, height, frame_width, frame_height} (the offset and size in the scaled frame the crop cuts from). Absent for a dry run whose input is not there yet. picture, after a real run, is the measurement"},
+        "crop_path": {"type": "object", "description": "--crop-path only (#803), in dry-run JSON, saved plans and real results: the moving window as run, {source (the path file as given), schema (detection-skill/reframe@1 or plain), points, interpolation (step|linear), window {width, height} in source pixels, first_t, last_t (seconds on the input's clock; the first point holds before first_t and the last after last_t, a note says when that is part of the clip), clamped_points (always 0: a window outside the frame is refused, never moved)}. crop, picture and crop_check are not reported with it: the window is not one rectangle"},
         "placed": {"type": "object", "description": "--fit pad or --fit blur with a known source size, in dry-run JSON, saved plans and real results (#581): where the picture lands in the frame, planned from the filters' own rules: {x, y, width, height, frame_width, frame_height, scale (width over the source's displayed width), source_width, source_height}. Pad floors the picture's size and offset to the chroma grid of the line written (4:2:0; 4:2:2 for --codec prores), the blur graph floors only the offset, to the source's. picture, after a real run, is the measurement"},
         "zoom": {"type": "object", "description": "--zoom only (#647): the move as run, {direction: in|out, from, to, start, end (output seconds), anchor {x, y}, frame {width, height}}, and after a real run check: {measured: true, source_frames, output_frames, max_timestamp_drift, source_duration, output_duration, source_fps, output_fps, frames_match, timestamps_match, duration_match, fps_match} read from both files' packets, or {measured: false, reason} when the frame times could not be read or the run also trims, retimes or regrids the picture."}},
     "cropdetect": {
@@ -702,7 +721,9 @@ EMITTED_KEYS: Dict[str, Dict[str, Any]] = {
         "emoji": {"type": "object", "description": "text with emoji only: {mode, count, clusters, assets, missing, overlays}"},
         "broken_inside_word": {"type": "integer", "description": "present when above 0: words hard-sliced because they did not fit a line alone"}},
     "loudness": {
-        "loudnorm_mode": {"enum": ["linear", "dynamic"], "description": "--dry-run only (a real run reports it in result): the mode loudnorm's planned pass 2 runs in for the measured input"}},
+        "loudnorm_mode": {"enum": ["linear", "dynamic"], "description": "--dry-run only (a real run reports it in result): the mode loudnorm's planned pass 2 runs in for the measured input"},
+        "bands": {"type": "object", "description": "--measure-only --bands only (#805): {grid, weighting: none, unit, window: {start, end}, gate: {kind, absolute_dbfs, relative_db, threshold_dbfs, block_seconds, blocks_used, blocks_total}, levels: [{centre_hz, low_hz, high_hz, level_db}], per_channel (--per-channel: [{channel, levels}], else null), method, decode_passes, notes}; level_db is the mean power of the gated blocks through a band-pass at the band's own edges, null (with a note) when no block passed the gate; a band whose upper edge is not below Nyquist is left out and named in notes"},
+        "stereo_width": {"type": "object", "description": "--measure-only --stereo-width only (#805): {correlation (-1..1), side_to_mid_db, gate_threshold_dbfs, window, method, decode_passes, note}, over the same gated blocks as bands; null values with a note for anything but two channels or when no block passed the gate"}},
     "join": {
         "reencoded": {"type": "boolean", "description": "--copy --transition none only: false, the clips were joined by stream copy"},
         "audio_substituted": {"type": "array", "items": {"type": "string"}, "description": "a re-encoded video join: the clips with no audio stream, whose span of the join is generated silence (notes says the same); [] when every clip has sound"},
@@ -720,7 +741,8 @@ EMITTED_KEYS: Dict[str, Dict[str, Any]] = {
         "highlights": {"type": "array", "description": "--highlights only: [{start, end, duration}] the proposed ranges"},
         "highlights_total": {"type": "number", "description": "--highlights only: the ranges' total seconds"},
         "highlights_rank_by": {"enum": ["audio", "duration"], "description": "--highlights only: --rank-by"},
-        "sheet": {"type": "string", "description": "--sheet only: the contact sheet path (under --dry-run the path that would be written; nothing is drawn)"}},
+        "sheet": {"type": "string", "description": "--sheet only: the contact sheet path (under --dry-run the path that would be written; nothing is drawn)"},
+        "find": {"type": "object", "description": "--find only (#692; no scene, scenes or audio_peaks then): {text, words_file, count (times said), nth, matches: [{text, start, end (the words' own times), confidence (the lowest word probability; null when a word has none), words: [first, last] (the indices cut.py --word-segments takes)}]}; matching ignores case, punctuation and full/half width and takes whole consecutive words; not said is completed with matches [] and a note"}},
     "batch": {
         "jobs": {"type": "integer", "description": "the parallelism actually applied"},
         "jobs_requested": {"type": ["integer", "null"], "description": "the --jobs asked for (auto resolved to a number)"},
@@ -769,8 +791,8 @@ def output_schema(name: str, meta: Dict[str, Any], hw: bool = False) -> Dict[str
             "probe": {"type": "object", "description": "probe of the output when a file was written"},
             "output_identity": {"type": "object", "description": "2.24: {size, mtime_ns} of the file this run wrote, absent under --dry-run; pass it to check.py --expect-identity SIZE:MTIME_NS so the check grades this file and not whatever later sits at the path"},
             "encoder": {"type": "string", "description": "the video encoder the last ffmpeg command used (after any GPU->CPU fallback; under --dry-run the planned one; render.py and waveform.py: their stages' commands included), `copy` for a stream copy; absent when no command encoded video"},
-            "hw": {"type": "object", "description": "present when VideoToolbox was asked for (--hw, $FFMPEG_SKILL_HW, a render.py stage, a batch.py item), on export.py when $FFMPEG_SKILL_HW=1 is set but its delivery preset does not take it, and when this ffmpeg build has no libx264/libx265 and an encode ran on VideoToolbox instead: {requested: whether this run's encodes were asked onto VideoToolbox (false for that export, and for the build without libx264/libx265), source: flag|env|auto (auto: nobody asked, the build has no libx264/libx265 and this Apple Silicon machine ran VideoToolbox in its place), used: true|false whether the encoder that ran last is VideoToolbox, null under --dry-run (nothing ran) and when this process ran no encode itself (batch.py: its stages are child processes; its top-level hw gathers the items' requested/source/fallback/notes and each results row carries its item's encoder and hw), fallback: a job VideoToolbox refused (encoder open or compression session failure; nothing else is retried) was re-encoded on the CPU, notes: why an encode stayed on or fell back to the CPU, and, when $FFMPEG_SKILL_HW chose the GPU and it ran, what that costs and that --no-hw opts out}. A VideoToolbox encode also adds a top-level notes line: its quality is not CRF-equivalent. A kind: ffmpeg failure under --hw / $FFMPEG_SKILL_HW carries encoder and hw too"},
-            "encode": {"type": "object", "description": "#576: the settings the last video encode ran with, read off its command line (absent when nothing encoded video): {codec: h264|hevc|av1|prores (or the encoder's own name), crf (null where the encoder takes none: prores, VideoToolbox), preset (null where it has none), hw: whether it is VideoToolbox, policy: {locked, applied: the keys $FFMPEG_SKILL_ENCODE set for this tool's own flags, the call not giving them} or null when the variable is unset}; batch.py: on each results row"},
+            "hw": {"type": "object", "description": "present when the GPU (VideoToolbox; NVENC off macOS) was asked for (--hw, $FFMPEG_SKILL_HW, a render.py stage, a batch.py item), on export.py when $FFMPEG_SKILL_HW=1 is set but its delivery preset does not take it, and when this ffmpeg build has no libx264/libx265 and an encode ran on VideoToolbox instead: {requested: whether this run's encodes were asked onto VideoToolbox (false for that export, and for the build without libx264/libx265), source: flag|env|auto (auto: nobody asked, the build has no libx264/libx265 and this Apple Silicon machine ran VideoToolbox in its place), used: true|false whether the encoder that ran last is a GPU one (VideoToolbox, NVENC), null under --dry-run (nothing ran) and when this process ran no encode itself (batch.py: its stages are child processes; its top-level hw gathers the items' requested/source/fallback/notes and each results row carries its item's encoder and hw), fallback: a job the GPU encoder refused (encoder open or compression session failure; nothing else is retried) was re-encoded on the CPU, notes: why an encode stayed on or fell back to the CPU, and, when $FFMPEG_SKILL_HW chose the GPU and it ran, what that costs and that --no-hw opts out}. A GPU encode also adds a top-level notes line: its quality is not CRF-equivalent. A kind: ffmpeg failure under --hw / $FFMPEG_SKILL_HW carries encoder and hw too"},
+            "encode": {"type": "object", "description": "#576: the settings the last video encode ran with, read off its command line (absent when nothing encoded video): {codec: h264|hevc|av1|prores (or the encoder's own name), crf (null where the encoder takes none: prores, VideoToolbox, NVENC), preset (null where it has none), hw: whether it is a GPU encoder (VideoToolbox, NVENC), policy: {locked, applied: the keys $FFMPEG_SKILL_ENCODE set for this tool's own flags, the call not giving them} or null when the variable is unset}; batch.py: on each results row"},
             "preview": {"type": "boolean", "description": "#576: true when --fast made this a preview (x264 preset veryfast), never a final; absent otherwise"},
             "plan": {"type": "string", "description": "with --plan FILE: the plan document written (the run itself is a dry run)"},
             "verified": {"type": "boolean", "description": "true only with a successful artifact probe or equivalent file check and when every self-check (verification) passed; false under --dry-run"},
@@ -827,7 +849,7 @@ def output_schema(name: str, meta: Dict[str, Any], hw: bool = False) -> Dict[str
                  "audition": {"type": "object", "description": "--audition DIR (#581): {dir, index (DIR/index.json: the same document, with source in place of index), seconds, height (the clips' lines: at most 360, never enlarged; null for a sound-only cut), count, cuts: [{cut_index, source_out, source_in, output_t (the join's time in the cut), clip (DIR/cut_NNN.mp4, .m4a for a sound-only cut), clip_source ([[start, end], [start, end]]: the source times the clip joins), join_at (seconds into the clip), duration and audio (measured on the written clip; null under --dry-run)}]}. One clip per join between two kept ranges, made by the join the cut itself uses (no fade), each side at most --audition-seconds and at most its own range; a range removed at the file's start or end joins nothing and has no clip. Written under --list too (the clips are all that is rendered), before the cut otherwise (they need none), nothing under --dry-run"},
                  "silence_kinds": {"type": "array", "description": "2.20: per detected silence, digital (at or below -90 dBFS) or below_threshold"},
                  "silence_breakdown": {"type": "object", "description": "2.20: {digital, below_threshold}: the count and seconds of each, with the level that defines it"},
-                 "hint": {"type": "string", "description": "when nothing sat below --threshold: the track's measured level and the --threshold that would find its pauses"},
+                 "hint": {"type": "string", "description": "when nothing sat below --threshold: the peak of the quietest --min-silence stretch and the --threshold 3 dB above it that finds that pause"},
                  "speech_aware": {"type": "object", "description": "--speech-aware (1.18): {min_silence, floor, breaths_kept, breaths_kept_seconds, breaths}"},
                  "filler": {"type": "object", "description": "--filler: {lang, source (whisper-json:FILE | whisper:ENGINE | parakeet:ENGINE), engine, transcription (with --transcribe: {engine, model, language, routing}), removed, removed_count, matched_untimed (listed words in the transcript with no usable timing, not removed), matched_too_long (listed words longer than a filler, kept), ...}"}}
     elif name == "sync":
@@ -876,9 +898,12 @@ def output_schema(name: str, meta: Dict[str, Any], hw: bool = False) -> Dict[str
         extra = {"picture": {"type": "object", "description": "after an export with both preset frame dimensions and scaling enabled: measured pad, blur-fill foreground or crop rectangle in the written frame (same fields as fit.py); omitted under --dry-run"},
                  "repair": {"type": "object", "description": "--repair (2.24): {before, after}, each {timestamp_warnings, decode_errors} counted over one full decode at -v warning"},
                  "loudness": {"type": "object", "description": "platform presets with audio: the written file's lufs/tp against target_lufs/target_tp. ok is true when inside the spec. normalized says whether export ran loudness.py to correct the file. silent true (lufs \"-inf\", ok false, normalized false) when the written audio is silent. measured false (lufs, tp and ok null, reason not_measured) when unreadable; too_short true (lufs and ok null, tp measured) for audio shorter than one 400 ms gating block."},
-                 "alpha_mode": {"enum": ["straight", "premultiplied"], "description": "alpha presets only (prores4444, prores4444xq, qtrle, vp9-alpha, hap-alpha): how the colour was written, from --alpha-mode (default straight). The `alpha` verification step compares the written file's alpha with the source's frame by frame, tolerance 2 of 255 per frame (comparison: {ok, paired, worst_delta, worst_frame}; with a different frame count the mean and the most transparent frame, paired false; frames: {expected, measured}, each {mean, min, frames}); `codec` compares the written codec and profile with the preset's"},
+                 "alpha_mode": {"enum": ["straight", "premultiplied"], "description": "alpha presets only (prores4444, prores4444xq, qtrle, vp9-alpha, hap-alpha, png-sequence): how the colour was written, from --alpha-mode (default straight). The `alpha` verification step compares the written file's alpha with the source's frame by frame, tolerance 2 of 255 per frame (comparison: {ok, paired, worst_delta, worst_frame}; with a different frame count the mean and the most transparent frame, paired false; frames: {expected, measured}, each {mean, min, frames}); `codec` compares the written codec and profile with the preset's"},
                  "key": {"type": "object", "description": "--preset key-fill only: the key file {output (<out stem>_key.mov), identity, sha256, timecode (the source's start timecode written on both, or null)}. Verification adds key_fill_pair (width, height, frame count, rate and the video streams' lengths equal on both files) and key_level (the key's level against the source's alpha frame by frame, tolerance 2 of 255); the source's subtitle/data streams are not written (non_av_streams.dropped, reason key_fill)"},
                  "fill_sha256": {"type": "string", "description": "--preset key-fill only: the fill file's SHA-256 (the key's is key.sha256)"},
+                 "sequence": {"type": "object", "description": "--preset png-sequence only (#841): {frames, rate (the source's r_frame_rate), start_timecode, pix_fmt (rgba, or rgba64be for a source deeper than 8 bits), width, height}; the folder is in outputs, and verification adds frames (the count against the source's) beside alpha"},
+                 "outputs": {"type": "array", "items": {"type": "string"}, "description": "--preset png-sequence only: [the folder of frames] (top-level output is null)"},
+                 "manifest": {"type": "string", "description": "--preset png-sequence only: the folder's manifest.json, which holds sequence's fields and files [{name, sha256}]"},
                  "trimmed": {"type": "object", "description": "present when the source was longer than the preset's platform maximum and the export was cut to it (no --allow-long): {from, to} in seconds; notes says so too"},
                  "non_av_streams": {"type": "object", "description": "the source's subtitle and data streams: {kept: [{type: subtitle|data, index (n-th of its type), codec, language (subtitle), output_codec}], dropped: [{type, index, codec, language, reason: write_failed|gif|key_fill|not_in_output}]}, read back from the written file (under --dry-run, as planned). A subtitle track is copied when the container holds it as it is, else converted to the container's text track (mov_text in .mp4/.mov, SubRip in .mkv); a trimmed export cuts it at the same point. Both lists are empty for a source with neither"},
                  "dropped_non_av_streams": {"type": "boolean", "description": "true when non_av_streams.dropped is not empty; a notes line says so too"},
@@ -947,7 +972,7 @@ def output_schema(name: str, meta: Dict[str, Any], hw: bool = False) -> Dict[str
                  "drift_ppm": {"type": "array", "items": {"type": ["number", "null"]}, "description": "--fix-drift: per input, the drift measured against the reference (the reference itself 0, the clock); null for a camera whose drift was not measured, with the reason in drift_skipped_reason (also a diagnostics.skipped entry, drift_correction_skipped)"},
                  "drift_skipped_reason": {"type": "array", "items": {"enum": ["too_short", "low_confidence", None]}, "description": "--fix-drift: per input, why its drift was not measured (too_short: no tail window far enough from the head; low_confidence: the tail did not correlate), null when it was and for the reference"}}
     elif name == "join":
-        extra = {"mode": {"enum": ["video", "audio", "copy"], "description": "copy: --copy --transition none wrote a stream copy"}, "clips": {"type": "integer"}, "transition": {"type": "string"},
+        extra = {"mode": {"enum": ["video", "audio", "copy"], "description": "copy: --copy --transition none wrote a stream copy"}, "clips": {"type": "integer"}, "transition": {"type": "string", "description": "none (the default: end to end) or the transition asked for"},
                  "expected_duration": {"type": ["number", "null"], "description": "clip lengths minus the transitions; null under --dry-run while an input is pending (its length is unknown)"},
                  "frame_rate": {"type": "string", "description": "video mode only: the join's frame rate as an exact fraction (\"30000/1001\"), the rate every clip length and xfade offset is counted in"},
                  "clip_frames": {"type": "array", "items": {"type": "integer"}, "description": "video mode only: per clip, the whole frames of frame_rate it holds in the join (its picture's, or the frames that cover a sound running more than a frame past it); its sound is cut to the samples those frames last. A pending --dry-run input counts 0"},
@@ -964,11 +989,16 @@ def output_schema(name: str, meta: Dict[str, Any], hw: bool = False) -> Dict[str
         extra = {"video": {"type": "boolean", "description": "true when the input's video stream was copied; false for an audio output extension (extraction)"},
                  "audio_stream": {"type": "integer", "description": "which input audio stream was processed (--audio-stream)"},
                  "dynamics": {"type": "array", "items": {"enum": ["agate", "acompressor", "alimiter"]}, "description": "typed dynamics filters applied, in graph order"},
-                 "tracks": {"type": "array", "description": "--track only (#420): one entry per audio stream of the written file, in order, the input's own sound first: [{index, file (the source), title, language, channels, duration}], the last four as ffprobe and the decoder read the written file (null where it holds none or could not be measured; a dry run lists the names and languages asked, with channels and duration null). A track_tags step checks the names and languages asked against the file; the streams step checks the count; a track_duration step with reason not_measured says a length could not be counted"},
+                 "gain_envelope": {"type": "object", "description": "--gain-envelope / --gain-point only (#808): {points (how many), interpolation (linear_db, linear_amplitude or step), target (main, music or effects), first_t, last_t (seconds; before the first point and after the last the end values hold), measured (true in a real run of the main track whose level the envelope alone changes; false for a bed, for a run that also changes the level some other way, and for --dry-run)}. The envelope is applied per sample (aeval), so a point lands on its sample. A bed target without a start keeps #808's output-length bound; with a start, t is the bed's own time from where its sound begins and points are bounded by how far the bed is heard (one pass unless music loops, and never past the output's end). Verification, when measured: a gain_envelope step {tolerance: 0.5, windows: [{start, end, expected_db, measured_db, ok}], ok}, the written level against the source's in up to six windows, one in the middle of each stretch of the envelope (--gain's dB added); `reason: not_measured`, ok false, when no window could be read"},
+                 "eq": {"type": "array", "description": "--eq / --eq-file only (#804): the bands applied, in order: [{type (peak, lowshelf, highshelf, highpass, lowpass), freq_hz, gain_db (null for a pass band), q (null for a pass band of order 1), order (pass bands: 1 or 2 poles), target_db (a curve file: the gain asked at that centre; gain_db is the one solved so that the cascade's response, band-averaged, is target_db)}]; [] when a curve asks for no change. A dry run lists the plan. With a boost, a real run adds the eq_peak verification step"},
+                 "eq_curve": {"type": "object", "description": "--eq-file with a {grid, gains_db} curve only (#804): {grid, q (the bands' Q), max_fit_error_db (the largest difference left, in dB, between the requested band levels and the modelled response: computed from the biquads' formula, not measured)}"},
+                 "pan": {"type": "object", "description": "--pan, --music-pan, --effects-pan only (#809): one entry per panned source, keyed by the flag, {position (-1 left .. +1 right), law (dB at the centre: -3, -4.5, -6 or 0), mode (place: a mono source written as stereo; balance: a stereo source, each side kept in its own channel and the far side lowered), gains_db: {left, right} (null for a side the pan silences)}"},
+                 "limiter": {"type": "object", "description": "--limit-mode true-peak only (#806; absent in the default sample mode): {mode: \"true-peak\", ceiling_dbtp (--limit-ceiling, 0 by default), oversample (4: the limiter ran at 4x the sample rate); the true_peak verification step (a real run) holds the written audio's measured true peak, ok within 0.1 dB of the ceiling"},
+                 "tracks": {"type": "array", "description": "--track, or --track-name / --track-lang alone (#420, #807): one entry per audio stream of the written file, in order, the input's own sound first: [{index, file (the source), title, language, channels, duration}], the last four as ffprobe and the decoder read the written file (null where it holds none or could not be measured; a dry run lists the names and languages asked, with channels and duration null). A track_tags step checks the names and languages asked against the file; the streams step checks the count; a track_duration step with reason not_measured says a length could not be counted"},
                  "silent": {"type": "array", "description": "--on-silent warn (default), only when a track was silent: [{flag, path, peak_db}] for each --music/--replace/--effects file, or under --duck the voice (flag \"input\"), whose whole-file peak is at or below --silence-threshold (default -50 dBFS); it was mixed anyway. --on-silent fail refuses instead, reason \"silent (peak X dBFS)\" in problems"},
                  "notes": {"type": "array", "items": {"type": "string"}, "description": "present with `silent`: which tracks were silent and how to refuse them"},
                  "timing": {"type": "object", "description": "#486: {tempo, atempo, length_samples, sample_rate}: the --tempo factor (null without it), the atempo stages (each 0.5..2.0, [] at tempo 1) whose product it is, --length-samples (null without it) and the sample rate that count is in (null when not measured yet); with --length-samples a length_samples verification step counts the written track's decoded samples (exact for PCM/FLAC/ALAC, within tolerance_samples, one codec frame, for a lossy codec)"},
-                 "audio": {"type": "object", "description": "what the mix was built from: voice (null | light | medium | strong), stereo_widen, channel (--channel N, the 0-based channel kept, else null), sample_rate (--sample-rate, else null; both are read back from the output as the channels / sample_rate verification steps), effects/effects_volume, and with --music the music_volume plus duck (null when --duck was not given, else the threshold in dB and linear, the sidechain gate's ratio, attack_ms, release_ms, and amount_db, the depth in dB the bed is lowered under speech)"}}
+                 "audio": {"type": "object", "description": "what the mix was built from: voice (null | light | medium | strong), stereo_widen, channel (--channel N, the 0-based channel kept, else null), sample_rate (--sample-rate, else null; both are read back from the output as the channels / sample_rate verification steps), effects/effects_volume/effects_start, and with --music the music_volume/music_start plus duck (null when --duck was not given, else the threshold in dB and linear, the sidechain gate's ratio, attack_ms, release_ms, and amount_db, the depth in dB the bed is lowered under speech)"}}
     if name in ("silence", "verify"):
         extra["cut_plan"] = {"type": "object", "description": "pacing-cut-plan@1, source frame and audio sample spans, times in milliseconds"}
     if name == "silence":
@@ -995,7 +1025,7 @@ def output_schema(name: str, meta: Dict[str, Any], hw: bool = False) -> Dict[str
         # emit() adds the VideoToolbox quality line to `notes` on every tool that takes --hw, so every
         # such tool publishes `notes`, and a tool-specific condition (loop's "--boomerang ... the audio
         # was dropped", export's own lines) is not the only one it can carry
-        gpu = "a line that its quality is not CRF-equivalent (on a VideoToolbox encode: --hw / $FFMPEG_SKILL_HW; see hw)"
+        gpu = "a line that its quality is not CRF-equivalent (on a VideoToolbox/NVENC encode: --hw / $FFMPEG_SKILL_HW; see hw)"
         if isinstance(notes, dict) and notes.get("description"):
             props["notes"] = dict(notes, description=notes["description"] + "; also " + gpu)
         else:
@@ -1019,32 +1049,33 @@ def skill_examples() -> Dict[str, List[Dict[str, Any]]]:
     `prompts` is a list because a row often gives several phrasings ("cut from 1:20 to 2:05",
     "trim the first 10 s") for the one `command`; `command` has the markdown backticks
     stripped but otherwise keeps the row's own text (including "or"/"then" alternatives).
+    #687: SKILL.md keeps only the rows whose command is not the obvious one, so a tool its table
+    does not name takes its rows from references/requests.md, the table every request is in.
     """
     examples: Dict[str, List[Dict[str, Any]]] = {}
-    try:
-        lines = (ROOT / "SKILL.md").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return examples
-    in_table = False
     esc_pipe = "\x00"  # a markdown-escaped "\|" (a literal pipe inside a cell, e.g. broll's --audio b\|mix) is not a column separator
-    for line in lines:
-        if line.startswith("| User says"):
-            in_table = True
+    for doc in ("SKILL.md", "references/requests.md"):
+        if not (ROOT / doc).is_file():
             continue
-        if not in_table:
-            continue
-        if not line.startswith("|"):
-            break
-        if line.startswith("|---") or line.startswith("|-----"):
-            continue
-        cells = line.strip().strip("|").replace("\\|", esc_pipe).split("|")
-        if len(cells) != 2:
-            continue
-        prompt_cell, do = (c.replace(esc_pipe, "|").strip() for c in cells)
-        prompts = re.findall(r'"([^"]+)"', prompt_cell) or [prompt_cell.strip('"')]
-        command = re.sub(r"`([^`]*)`", r"\1", do)
-        for tool in dict.fromkeys(re.findall(r"`([a-z][a-z0-9_]*)\.py", do)):
-            examples.setdefault(tool, []).append({"prompts": prompts, "command": command})
+        lines = (ROOT / doc).read_text(encoding="utf-8").splitlines()
+        found: Dict[str, List[Dict[str, Any]]] = {}
+        in_table = False
+        for line in lines:
+            if not in_table:
+                in_table = line.startswith("| User says")
+                continue
+            if not line.startswith("|"):
+                break
+            cells = line.strip().strip("|").replace("\\|", esc_pipe).split("|")
+            if len(cells) != 2 or line.startswith("|---"):
+                continue
+            prompt_cell, do = (c.replace(esc_pipe, "|").strip() for c in cells)
+            prompts = re.findall(r'"([^"]+)"', prompt_cell) or [prompt_cell.strip('"')]
+            command = re.sub(r"`([^`]*)`", r"\1", do)
+            for tool in dict.fromkeys(re.findall(r"`([a-z][a-z0-9_]*)\.py", do)):
+                found.setdefault(tool, []).append({"prompts": prompts, "command": command})
+        for tool, rows in found.items():
+            examples.setdefault(tool, rows)
     return examples
 
 
@@ -1337,12 +1368,21 @@ PYTHON_UNSUPPORTED = ("error: Python {v} is not supported since ffmpeg-skill 3.0
                       "CPython 3.9 is end of life): use Python 3.10+.")
 FFMPEG_UNSUPPORTED = ("error: FFmpeg {v} is not supported since ffmpeg-skill 3.0.0 (5.x was deprecated in 2.14.0): "
                       "use FFmpeg 6.1+.")
+# 4.38.0 deprecates Python 3.10 (#838): a stderr line from doctor and the npx installer, nothing else
+PYTHON_DEPRECATED = ("warning: Python {v} is deprecated since ffmpeg-skill 4.38.0 and 5.0.0 removes it "
+                     "(upstream CPython support for 3.10 ended in October 2026): use Python 3.11+.")
 
 
 def python_unsupported(version_info: Optional[tuple] = None) -> Optional[str]:
     """The unsupported-interpreter line for this Python, or None when it is 3.10 or later."""
     vi = tuple(version_info if version_info is not None else sys.version_info)[:2]
     return PYTHON_UNSUPPORTED.format(v=f"{vi[0]}.{vi[1]}") if vi < MIN_PYTHON else None
+
+
+def python_deprecated(version_info: Optional[tuple] = None) -> Optional[str]:
+    """The deprecation line for a Python 3.10 interpreter, else None."""
+    vi = tuple(version_info if version_info is not None else sys.version_info)[:2]
+    return PYTHON_DEPRECATED.format(v="3.10") if vi == (3, 10) else None
 
 
 def ffmpeg_unsupported(version: Optional[str]) -> Optional[str]:
@@ -1446,12 +1486,13 @@ def _parakeet_available() -> bool:
     return any(runtime_check(e, SafeShutil(shutil)) for e in ("parakeet-mlx", "parakeet.cpp"))
 
 
-def _hw_default() -> Dict[str, Any]:
-    """--hw's machine facts, normalised (never the raw environment value): whether VideoToolbox
-    constant-quality encoding can run here (the tools' own check: Apple Silicon hardware, also
-    under a Rosetta Python), and whether $FFMPEG_SKILL_HW makes it the default."""
+def _hw_default(encoders: Optional[List[str]] = None) -> Dict[str, Any]:
+    """--hw's machine facts, normalised (never the raw environment value): whether its GPU line can be
+    chosen here (Apple Silicon hardware, also under a Rosetta Python; off macOS h264_nvenc/hevc_nvenc
+    in the build's `encoders`, #694, listed and not proven usable), and whether $FFMPEG_SKILL_HW makes it the default."""
     from _common.runner import env_hw, hw_platform_reason
-    return {"platform_ok": hw_platform_reason() is None, "default_on": env_hw()}
+    nvenc = platform.system() != "Darwin" and bool({"h264_nvenc", "hevc_nvenc"} & set(encoders or ()))
+    return {"platform_ok": hw_platform_reason() is None or nvenc, "default_on": env_hw()}
 
 
 def _default_font() -> str:
@@ -1592,7 +1633,7 @@ def doctor() -> Dict[str, Any]:
     `gpu_encoders` is a separate, honest answer to a question none of the required/optional
     capabilities above ask: which GPU-backed encoders (nvenc, videotoolbox, qsv, vaapi, amf) this
     ffmpeg BUILD carries, from `-encoders` alone. No tool requires one -- every tool runs on CPU
-    x264/x265 unless `--hw` / FFMPEG_SKILL_HW=1 puts it on VideoToolbox (Apple Silicon only) -- so
+    x264/x265 unless `--hw` / FFMPEG_SKILL_HW=1 puts it on VideoToolbox (Apple Silicon) or NVENC (off macOS) -- so
     `gpu_encoders` never affects `ok` or any tool's `usable` (`covered_by` is the one place a
     VideoToolbox encoder counts: for a libx264/libx265 the build lacks, see above). It
     only proves the build shipped the capability, never that the GPU/driver on this machine will
@@ -1708,7 +1749,7 @@ def doctor() -> Dict[str, Any]:
         "tools": _tool_usability(state, drawtext_crashed, covered, unsupported),
         "covered_by": covered,
         "gpu_encoders": _gpu_encoders(listings["encoders"]),
-        "hw": _hw_default(),
+        "hw": _hw_default(listings["encoders"]["names"]),
         "fonts": _fonts_capability(probe=True),
         "speech_engines": speech_engines,
     }
@@ -2023,7 +2064,9 @@ def tool_spec(name: str, version: str) -> Dict[str, Any]:
 # removes it in the major. `where` says which surface a caller sees it on. Empty at 2.0.0 and at
 # 3.0.0: every deprecation announced in 1.x and 2.x was settled by its major (REMOVED below).
 # A beta tool's argument goes in the minor release after the one that lists it (4.x's beta rule).
-DEPRECATED: List[Dict[str, str]] = []  # overlay.py's three emoji options (#749) go in 4.22.3, the beta rule
+DEPRECATED: List[Dict[str, str]] = [  # overlay.py's three emoji options (#749) went in 4.22.3, the beta rule
+    {"what": "running on Python 3.10 (the requirements.python floor)", "since": "4.38.0", "removed_in": "5.0.0", "where": "behaviour",
+     "replacement": "Python 3.11 or later; until 5.0 a 3.10 interpreter works, and doctor and the npx installer print one warning line (#838)"}]
 
 # What each major removed or changed, with the version that deprecated each: the "Removed" half of
 # the policy's step 3, kept in the contract so a caller migrating can diff it instead of reading a
@@ -2340,6 +2383,13 @@ def build(detect: bool = True) -> Dict[str, Any]:
                 "offline": "HF_HUB_OFFLINE=1 keeps faster-whisper and parakeet-mlx on the cached copy",
             },
             "input_mutation": False,
+            "usage_record": {
+                "enabled_by": "FFMPEG_SKILL_USAGE_LOG: unset, empty or 0 = off (the default; nothing is written anywhere); 1 = ffmpeg-skill/usage.jsonl under $XDG_STATE_HOME (default ~/.local/state; %LOCALAPPDATA% on Windows); an absolute path = that file",
+                "format": "one JSON line appended per tool run, dry runs and refusals included: {tool, version, status (completed | failed), kind (error.kind; usage for a command line argparse refused; internal for a traceback), reason (error.reason), flags (the option names given, sorted, as the tool defines them), seconds, ffmpeg_major}",
+                "never": "an option's value, a positional, a path, a file name, a message or any text the caller gave; nothing leaves the machine",
+                "refused": "a log path that is not absolute, is outside FFMPEG_SKILL_ROOTS (when set), is a path the command line names, or is not a regular file: judged before the run, a diagnostics.warnings entry (usage_record_refused) and no record; an append that fails at exit, or a log that turns out to be a file the run read or wrote, is one stderr line starting 'usage record:', since the document is already printed; never a change to the run's result or exit code",
+                "read": "python3 scripts/_contract.py doctor --usage (counts, JSON)",
+            },
         },
         "invocation": {
             "structured": {
@@ -2384,7 +2434,7 @@ def build(detect: bool = True) -> Dict[str, Any]:
                                       "hidden .<output>.ffskill-audit.jsonl beside the output, and a cache event's .ffskill-audit.jsonl in the "
                                       "cache directory (render.py --cache DIR) or the batch's output_dir. Never written under --dry-run; a write that "
                                       "fails is a diagnostics.warnings entry (audit_log_unwritable), never a failure"},
-            "error_kinds": {"input": "missing or unsuitable input, bad arguments", "ffmpeg": "ffmpeg/ffprobe returned an error (message carries the last stderr lines)", "output": "ffmpeg exited 0 but the artifact is missing, empty or unreadable (an empty file is removed)", "missing_tool": "something the run needs is not installed: ffmpeg or ffprobe not on PATH, or older than the supported 6.1 (error.reason ffmpeg_unsupported) (both exit 127); an encoder this build lacks for --codec, an export.py preset or an alpha line (encoder_missing); the libvpx-vp9 decoder for a VP9 source with an alpha layer (decoder_missing); no local speech-to-text engine for --transcribe (asr_engine_missing), or a named --engine that is not installed (these exit 1)","timeout": "one ffmpeg/ffprobe run exceeded --timeout (default 1800 s, FFMPEG_SKILL_TIMEOUT; verify.py's --timeout is per step, default 600 s) and was killed; partial output removed; exit 124", "verification": "the tool ran but its result failed the requested check: check.py platform rows (checks attached), render.py's check stage (output written, check attached), a render.py --template social pack with a destination that failed (pack rows attached; a destination that timed out or was interrupted gives that kind instead), batch.py items (results attached), verify.py steps (files attached), color.py --retag (output written, but ffprobe does not read the requested colour tags on it), loudness.py (output written, its true peak still above --tp after the re-encodes; result attached), join.py --copy (the stream-copied join does not hold the clips it was given; it is not moved to the output path, verification attached), export.py since 4.0.0 (a single-file video delivery other than GIF missed a required property: steps streams, codec (for an editing master also its profile and pixel format), frame_size, frame_rate, duration or file_size; output kept, verification attached); exit 1", "interrupted": "the tool received SIGINT or SIGTERM: the running ffmpeg (or sibling script) was stopped and its partial output removed; exit 130 or 143"},
+            "error_kinds": {"input": "missing or unsuitable input, bad arguments", "ffmpeg": "ffmpeg/ffprobe returned an error (message carries the last stderr lines)", "output": "ffmpeg exited 0 but the artifact is missing, empty or unreadable (an empty file is removed)", "missing_tool": "something the run needs is not installed: ffmpeg or ffprobe not on PATH, or older than the supported 6.1 (error.reason ffmpeg_unsupported) (both exit 127); an encoder this build lacks for --codec, an export.py preset or an alpha line (encoder_missing); the libvpx-vp9 decoder for a VP9 source with an alpha layer (decoder_missing); no local speech-to-text engine for --transcribe (asr_engine_missing), or a named --engine that is not installed (these exit 1)","timeout": "one ffmpeg/ffprobe run exceeded --timeout (default 1800 s, FFMPEG_SKILL_TIMEOUT; verify.py's --timeout is per step, default 600 s) and was killed; partial output removed; exit 124", "verification": "the tool ran but its result failed the requested check: check.py platform rows (checks attached), render.py's check stage (output written, check attached), a render.py --template social pack with a destination that failed (pack rows attached; a destination that timed out or was interrupted gives that kind instead), batch.py items (results attached), verify.py steps (files attached), color.py --retag (output written, but ffprobe does not read the requested colour tags on it), loudness.py (output written, its true peak still above --tp after the re-encodes; result attached), audio.py --limit-mode true-peak (output written, its true peak still above --limit-ceiling after three runs; verification attached), join.py --copy (the stream-copied join does not hold the clips it was given; it is not moved to the output path, verification attached), export.py since 4.0.0 (a single-file video delivery other than GIF missed a required property: steps streams, codec (for an editing master also its profile and pixel format), frame_size, frame_rate, duration or file_size; output kept, verification attached); exit 1", "interrupted": "the tool received SIGINT or SIGTERM: the running ffmpeg (or sibling script) was stopped and its partial output removed; exit 130 or 143"},
             "success_criterion": "exit 0 AND the output exists AND is non-empty AND ffprobe reads a stream from it; only then is status completed printed and the output probe attached",
         },
         "capabilities": caps,
@@ -2394,11 +2444,43 @@ def build(detect: bool = True) -> Dict[str, Any]:
     }
 
 
+def usage_summary() -> Dict[str, Any]:
+    """doctor --usage (#689): the local usage record, counted, for a user to paste into an issue. It reads the file
+    FFMPEG_SKILL_USAGE_LOG names and nothing else; the path goes to stderr only, so the document holds no directory."""
+    from _common.emit import USAGE_ENV, usage_log_path
+    path, bump = usage_log_path(), lambda d, k: d.__setitem__(k, d.get(k, 0) + 1)  # noqa: E731
+    out: Dict[str, Any] = {"enabled": bool(path), "records": 0, "unreadable": 0, "runs": {}, "failures": {}, "flags": {}, "versions": {}, "ffmpeg_major": {}}
+    if not path:
+        out["how"] = f"off: set {USAGE_ENV}=1 (or an absolute file) to record each run; PRIVACY.md lists what a line holds"
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines() if path else []
+    except (OSError, ValueError):
+        lines = []
+    for line in lines:
+        try:
+            r = json.loads(line)
+            tool, status = str(r["tool"]), str(r.get("status"))
+        except (ValueError, KeyError, TypeError):
+            out["unreadable"] += 1
+            continue
+        out["records"] += 1
+        bump(out["runs"].setdefault(tool, {}), status)
+        counted = [("versions", str(r.get("version"))), ("ffmpeg_major", str(r.get("ffmpeg_major") or "unknown"))]
+        counted += [("flags", f"{tool} {f}") for f in r.get("flags") or []]
+        if status != "completed":
+            counted.append(("failures", f"{tool} {r.get('kind') or '-'} {r.get('reason') or '-'}"))
+        for key, value in counted:
+            bump(out[key], value)
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", nargs="?", choices=["contract", "doctor"], default="contract")
     ap.add_argument("--json", action="store_true", help="JSON on stdout (the contract is always JSON)")
     ap.add_argument("--static", action="store_true", help="omit environment detection (available / missing capabilities)")
+    ap.add_argument("--usage", action="store_true",
+                    help="doctor only: counts from the local usage record FFMPEG_SKILL_USAGE_LOG turns on (#689), as JSON")
     ap.add_argument("--tool", action="append", metavar="NAME",
                     help="only this tool's entry under `tools` (repeatable; `cut` or `cut.py`); every other key is "
                          "unchanged. The whole contract is about 950 KB; with one tool, 55-85 KB")
@@ -2412,6 +2494,14 @@ def main() -> int:
             wanted.append(name)
     if wanted and args.command == "doctor":
         ap.error("--tool selects from the contract; doctor --json lists every tool under `tools`")
+    if args.usage and args.command != "doctor":
+        ap.error("--usage is a doctor option: doctor --usage")
+    if args.usage:
+        from _common.emit import usage_log_path
+        if usage_log_path():
+            print(f"usage record: {usage_log_path()} (delete the file to remove it)", file=sys.stderr)
+        print(json.dumps(usage_summary(), indent=2, sort_keys=True))
+        return 0
     if args.command == "doctor":
         d = doctor()
         # On stderr in both modes, so `doctor --json`'s stdout stays one JSON document: an
@@ -2419,7 +2509,7 @@ def main() -> int:
         # and the FFmpeg security advisories (`ffmpeg_security.warnings`, never part of `ok`).
         tested = d.get("ffmpeg_tested") or {"covered": True}
         untested = [] if tested["covered"] else [f"warning: FFmpeg on PATH: {tested['why']}; the tools run, but their results are not covered by the test suite on this build"]
-        for line in d["unsupported"] + d["ffmpeg_security"]["warnings"] + untested:
+        for line in d["unsupported"] + d["ffmpeg_security"]["warnings"] + untested + [python_deprecated()]:
             if line:
                 print(line, file=sys.stderr)
         if args.json:
@@ -2454,7 +2544,7 @@ def main() -> int:
                 print(f"note: overall 'ok' means nothing REQUIRED BY EVERY TOOL is missing -- {len(not_usable)} tool(s) still can't run today: {', '.join(not_usable)} (see doctor --json .tools for why)")
             gpu = d["gpu_encoders"]
             if gpu["status"] == "parsed":
-                print(f"GPU-backed encoders in this build: {len(gpu['present'])} (only --hw / FFMPEG_SKILL_HW=1 use one, VideoToolbox on Apple Silicon; names in doctor --json)")
+                print(f"GPU-backed encoders in this build: {len(gpu['present'])} (only --hw / FFMPEG_SKILL_HW=1 use one: VideoToolbox on Apple Silicon, h264_nvenc/hevc_nvenc off macOS; names in doctor --json)")
             print(_fonts_summary_line(d["fonts"]))
             print("full detail: doctor --json (capability lists, per-tool `usable`, fix hints)")
             for err in d["errors"]:

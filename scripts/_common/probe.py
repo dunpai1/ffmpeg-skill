@@ -132,6 +132,13 @@ MEDIA_EXT = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".ts", ".mts", ".m
              ".png", ".jpg", ".jpeg", ".webp"} | AUDIO_MEDIA_EXT
 
 
+def seek_args(path: str, at: float, seconds: "Optional[float]" = None) -> "Tuple[List[str], str]":
+    """decision.picture_seek() for `path`: the input options and the filter head of a decode of its
+    picture from `at` (for `seconds`) on the file's clock, the seek early on MPEG-TS (#696, #766)."""
+    from _common.decision import picture_seek
+    return picture_seek(probe(path, required=False) or {}, at, 0.0, seconds)
+
+
 def decode_gray_frames(path: str, fps: float, width: int, height: int, *, start: float = 0.0,
                        seconds: "Optional[float]" = None, check: bool = True) -> "List[bytes]":
     """Decode `path` to raw 8-bit grayscale frames at a low `fps`/`width`x`height`, one ffmpeg
@@ -140,13 +147,9 @@ def decode_gray_frames(path: str, fps: float, width: int, height: int, *, start:
     but at 1.18.0's resolutions (tens of pixels a side, a few fps) a whole shot is a few KB, so
     piping raw frames through Python stays cheap and needs no extra dependency."""
     ffmpeg = require_tool("ffmpeg")
-    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
-    if start:
-        cmd += ["-ss", f"{start:.3f}"]
-    cmd += ["-i", path]
-    if seconds is not None:
-        cmd += ["-t", f"{max(0.0, seconds):.3f}"]
-    cmd += ["-map", f"0:{PROBED_VIDEO}", "-vf", f"fps={fps:g},scale={width}:{height}:flags=area,format=gray",
+    pre, head = seek_args(path, start, None if seconds is None else max(0.0, seconds))
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", *pre, "-i", path]
+    cmd += ["-map", f"0:{PROBED_VIDEO}", "-vf", f"{head}fps={fps:g},scale={width}:{height}:flags=area,format=gray",
             "-f", "rawvideo", "-"]
     proc = run_analysis(cmd, check=False, text=False)
     if proc.returncode != 0 or not proc.stdout:
@@ -279,18 +282,20 @@ def _refuse_not_media(path: str, stderr: str) -> "None":
            hint=hint, path=path)
 
 
-def probe(path: str, role: str = "input", *, required: bool = True, advise_deinterlace: bool = False) -> Dict[str, Any]:
+def probe(path: str, role: str = "input", *, required: bool = True, advise_deinterlace: bool = False,
+          audio_stream: int = 0) -> Dict[str, Any]:
     """Return a compact, script-friendly description of a media file.
 
     role="output" marks a file this tool just wrote: a read failure is then reported as an
-    output-verification failure (kind "output") instead of an input problem.
+    output-verification failure (kind "output") instead of an input problem. role="inspect"
+    reads an input without recording it in the plan or its source-carry inventory.
     For an aggregate's evidence check, required=False returns {} on an unreadable file."""
     if not os.path.exists(path) or (role == "output" and STATE.dry_run):
         if not required:
             return {}
         if role == "output" and not STATE.dry_run:
             _output_failed(path, "not written")
-        if role == "input":
+        if role != "output":
             # a file behind a directory the user may not search is not "not found", and not an
             # earlier dry-run stage's output either (#558)
             refuse_denied_input(path)
@@ -310,7 +315,7 @@ def probe(path: str, role: str = "input", *, required: bool = True, advise_deint
                               "color_transfer": None, "color_primaries": None, "rotation": 0, "variable_frame_rate_suspected": False},
                     "audio": {"codec": None, "channels": 0, "sample_rate": 0}, "subtitle_streams": 0, "data_streams": 0}
         die(f"input not found: {path}")
-    if role == "input":
+    if role != "output":
         if not required and (os.path.isdir(path) or (os.path.isfile(path) and os.path.getsize(path) == 0)):
             return {}  # an optional probe reports "not usable" as {} (as a failed ffprobe did), never exits
         _refuse_unusable_input(path)
@@ -356,7 +361,8 @@ def probe(path: str, role: str = "input", *, required: bool = True, advise_deint
     fmt = raw.get("format", {})
     streams = raw.get("streams", [])
     video = next((s for s in streams if s.get("codec_type") == "video" and s.get("disposition", {}).get("attached_pic", 0) == 0), None)
-    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    audios = [s for s in streams if s.get("codec_type") == "audio"]
+    audio = audios[audio_stream] if 0 <= audio_stream < len(audios) else None
     subs = [s for s in streams if s.get("codec_type") == "subtitle"]
     data_stream_count = sum(1 for s in streams if s.get("codec_type") in ("data", "attachment"))
 
@@ -526,6 +532,16 @@ def probe(path: str, role: str = "input", *, required: bool = True, advise_deint
             "language": (a.get("tags") or {}).get("language"),
             "title": (a.get("tags") or {}).get("title"),
         } for n, a in enumerate(s for s in streams if s.get("codec_type") == "audio")]
+    if fmt.get("format_name") in ("nut", "flv", "mpegts"):
+        # NUT and FLV state no stream length, MPEG-TS one from a PES timestamp several AAC frames
+        # before the sound's end (#762): each stream ends where its last packet does
+        ends = _packet_ends(ffprobe, path, fmt)
+        for key, s in (("video", video), ("audio", audio)):
+            start = (out.get(key) or {}).get("start_time")
+            if s and start is not None and ends.get(s.get("index"), start) > start:
+                out[key]["duration"] = round(ends[s["index"]] - start, 6)
+        if ends and not any(_to_float(s.get("duration")) for s in streams):  # NUT's is its last pts, not a length
+            out["duration"] = round(max(ends.values()) - (out["start_time"] or 0.0), 6)
     if role == "input" and out.get("video") and out["video"].get("codec") \
             and os.path.splitext(path)[1].lower() not in _STILL_EXT:
         # a still (an overlay's logo, an insert card) is not a second picture source (#412 review)
@@ -540,26 +556,27 @@ def probe(path: str, role: str = "input", *, required: bool = True, advise_deint
     # what a source carries besides its picture and sound, for emit()'s source_carry comparison:
     # kept beside the probe, not in it, so no probe document changes
     lang = (audio.get("tags") or {}).get("language") if audio else None
-    _CARRY[os.path.realpath(path)] = {
-        "subtitles": len(subs),
-        "chapters": len(raw.get("chapters") or []),
-        "cover_art": sum(1 for s in streams if s.get("codec_type") == "video" and s.get("disposition", {}).get("attached_pic", 0)),
-        # Matroska attachments (a subtitle track's fonts, A256) and the playable pictures beside
-        # the one probe() describes, which a tool that writes one picture leaves out (A258)
-        "attachments": sum(1 for s in streams if s.get("codec_type") == "attachment"),
-        "video_streams": sum(1 for s in streams if s.get("codec_type") == "video"
-                             and not s.get("disposition", {}).get("attached_pic", 0)),
-        "creation_time": 1 if any(k.lower() == "creation_time" for k in (fmt.get("tags") or {})) else 0,
-        "audio_language": 1 if lang and lang.lower() != "und" else 0,
-        "timecode": 1 if out["timecode"].get("value") else 0,
-        "timecode_value": out["timecode"].get("value"),
-        "audio_channels": (_to_int(audio.get("channels")) or 0) if audio else 0,
-        "has_video": bool(video), "has_audio": bool(audio),
-        # the guard on time-bearing items (emit.source_carry): the length, and where the chapters are
-        "duration": out.get("duration"),
-        "chapter_times": [(round(_to_float(c.get("start_time")) or 0.0, 2), round(_to_float(c.get("end_time")) or 0.0, 2))
-                          for c in (raw.get("chapters") or [])],
-    }
+    if role != "inspect":
+        _CARRY[os.path.realpath(path)] = {
+            "subtitles": len(subs),
+            "chapters": len(raw.get("chapters") or []),
+            "cover_art": sum(1 for s in streams if s.get("codec_type") == "video" and s.get("disposition", {}).get("attached_pic", 0)),
+            # Matroska attachments (a subtitle track's fonts, A256) and the playable pictures beside
+            # the one probe() describes, which a tool that writes one picture leaves out (A258)
+            "attachments": sum(1 for s in streams if s.get("codec_type") == "attachment"),
+            "video_streams": sum(1 for s in streams if s.get("codec_type") == "video"
+                                 and not s.get("disposition", {}).get("attached_pic", 0)),
+            "creation_time": 1 if any(k.lower() == "creation_time" for k in (fmt.get("tags") or {})) else 0,
+            "audio_language": 1 if lang and lang.lower() != "und" else 0,
+            "timecode": 1 if out["timecode"].get("value") else 0,
+            "timecode_value": out["timecode"].get("value"),
+            "audio_channels": (_to_int(audio.get("channels")) or 0) if audio else 0,
+            "has_video": bool(video), "has_audio": bool(audio),
+            # the guard on time-bearing items (emit.source_carry): the length, and where the chapters are
+            "duration": out.get("duration"),
+            "chapter_times": [(round(_to_float(c.get("start_time")) or 0.0, 2), round(_to_float(c.get("end_time")) or 0.0, 2))
+                              for c in (raw.get("chapters") or [])],
+        }
     return planned_input(path, out) if role == "input" else out
 
 
@@ -914,9 +931,10 @@ def measure_signal_range(path: str, standard: str, window: float = 10.0,
             f":v='{out.format(lo=clo, hi=chi)}'")
     with tempfile.TemporaryDirectory(prefix="ffskill_levels_") as tmp:
         stats_file = os.path.join(tmp, "stats.txt")
-        vf = (f"signalstats=stat=brng,metadata=print:file={escape_filter_path(stats_file)},"
+        pre, head = seek_args(path, 0.0)  # each frame's time on the file's clock, where look --at reads it (#766)
+        vf = (f"{head}signalstats=stat=brng,metadata=print:file={escape_filter_path(stats_file)},"
               f"{mask},signalstats,metadata=print:file=-")
-        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-i", path, "-map", f"0:{PROBED_VIDEO}", "-an", "-sn", "-dn", "-vf", vf, "-f", "null", "-"]
+        cmd = [ffmpeg, "-hide_banner", "-nostdin", *pre, "-i", path, "-map", f"0:{PROBED_VIDEO}", "-an", "-sn", "-dn", "-vf", vf, "-f", "null", "-"]
         proc = run_analysis(cmd, check=False, record=True)
         try:
             with open(stats_file, encoding="utf-8", errors="replace") as f:
@@ -926,11 +944,10 @@ def measure_signal_range(path: str, standard: str, window: float = 10.0,
     masks = _metadata_frames(proc.stdout or "", _MASK_KEYS)
     if proc.returncode != 0 or not own or len(own) != len(masks):
         return None
-    t0 = next((t for t, _ in own if t == t), 0.0)
     rows: List[Dict[str, Any]] = []
     for (t, s), (_, m) in zip(own, masks, strict=True):
         y, u, v = (m.get(k, 0.0) / top * 100.0 for k in ("YAVG", "UAVG", "VAVG"))
-        rows.append({"t": (t - t0) if t == t else None, "y": y, "u": u, "v": v, "brng": s.get("BRNG", 0.0) * 100.0,
+        rows.append({"t": t if t == t else None, "y": y, "u": u, "v": v, "brng": s.get("BRNG", 0.0) * 100.0,
                      "min": {k: s.get(k.upper() + "MIN") for k in "yuv"}, "max": {k: s.get(k.upper() + "MAX") for k in "yuv"}})
 
     def summary(frames: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1037,6 +1054,26 @@ def analyze_levels(path: str, seconds: float = 20.0) -> Dict[str, Any]:
         "note": ("flat, low-contrast, desaturated picture tagged as SDR: probably a Log profile (S-Log/V-Log/C-Log). "
                  "Apply the camera's conversion LUT with color.py --lut" if looks_log else "contrast and saturation look like normal display-referred SDR"),
     }
+
+
+def _packet_ends(ffprobe: str, path: str, fmt: Dict[str, Any]) -> Dict[int, float]:
+    """Where each stream's packets end (the largest pts plus duration) in the file's last 10 s, by
+    stream index; {} when the file states no length or the read fails."""
+    start, length = _to_float(fmt.get("start_time")) or 0.0, _to_float(fmt.get("duration"))
+    if length is None:
+        return {}
+    proc = run([ffprobe, "-v", "error", "-read_intervals", "%.3f%%" % max(0.0, start + length - 10.0), "-show_entries",
+                "packet=stream_index,pts_time,duration_time", "-of", "csv=p=0", path], quiet=True, check=False)
+    ends: Dict[int, float] = {}
+    for line in (proc.stdout or "").splitlines() if proc.returncode == 0 else ():
+        try:
+            index, pts, dur = line.split(",")[:3]
+            index, end = int(index), float(pts) + (float(dur) if dur not in ("", "N/A") else 0.0)
+        except ValueError:
+            continue
+        if math.isfinite(end):
+            ends[index] = max(end, ends.get(index, end))
+    return ends
 
 
 def _tag_seconds(value: Any) -> "Optional[float]":
@@ -1389,8 +1426,9 @@ def detect_scenes(path: str, threshold: float, min_len: float, duration: float, 
     a real cut is a one-frame spike. On real footage this roughly doubles precision at
     equal recall compared with the raw scdet threshold."""
     ffmpeg = require_tool("ffmpeg")
-    proc = run_analysis([ffmpeg, "-hide_banner", "-nostdin", "-i", path, "-map", f"0:{PROBED_VIDEO}", "-an", "-vf",
-                         "scale=320:-2,scdet=threshold=0,metadata=print:file=-", "-f", "null", "-"])
+    pre, head = seek_args(path, 0.0)  # on the file's clock: a cut is a time a cut.py --start names (#766)
+    proc = run_analysis([ffmpeg, "-hide_banner", "-nostdin", *pre, "-i", path, "-map", f"0:{PROBED_VIDEO}", "-an", "-vf",
+                         head + "scale=320:-2,scdet=threshold=0,metadata=print:file=-", "-f", "null", "-"])
     # No `sc_pass=1` on scdet: on FFmpeg 5.x that option means "pass only the frames whose
     # score exceeds the threshold", so every truly static frame (score exactly 0 -- a title
     # card, colour bars) is dropped before metadata=print and the frame numbers are re-counted

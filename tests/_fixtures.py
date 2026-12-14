@@ -115,8 +115,10 @@ _install_test_isolation()
 # The host's own defaults must not reach the suite (every tool subprocess inherits os.environ):
 # FFMPEG_SKILL_ASR_ENGINE, FFMPEG_SKILL_ASR_MODEL or a PARAKEET_* setting would change which speech
 # engine or model a --transcribe test drives, or where parakeet-mlx writes. Tests that exercise those
-# opt in with an explicit env.
-for _k in ("FFMPEG_SKILL_ASR_ENGINE", "FFMPEG_SKILL_ASR_MODEL", "PARAKEET_MODEL", "PARAKEET_CPP_MODEL", "PARAKEET_OUTPUT_TEMPLATE"):
+# opt in with an explicit env. FFMPEG_SKILL_USAGE_LOG would append every test's runs to the host's
+# own usage record (#689); its tests set it to a file of their own.
+for _k in ("FFMPEG_SKILL_ASR_ENGINE", "FFMPEG_SKILL_ASR_MODEL", "PARAKEET_MODEL", "PARAKEET_CPP_MODEL", "PARAKEET_OUTPUT_TEMPLATE",
+           "FFMPEG_SKILL_USAGE_LOG"):
     os.environ.pop(_k, None)
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(HERE))
@@ -162,6 +164,55 @@ def _hung_state(pgid):
     return "PROCESSES AT THE KILL:\n" + "\n".join(lines) + "\n"
 
 
+# How long a tool has to report on its own after its hung ffmpeg is killed (#680)
+FFMPEG_GRACE = 30
+
+
+def _stop_hung(child):
+    """Stop a command past SH_LIMIT and read its pipes: (stdout, stderr, a note on what was done).
+
+    On POSIX the ffmpeg and ffprobe processes under it are killed first, so a tool that was waiting on
+    one gets its exit and its stderr and fails with its own message: the command and the tail of
+    ffmpeg's stderr, which until then sat in the tool's pipe and was lost with it (#680). The process
+    group is killed after that, or after FFMPEG_GRACE if the tool does not exit. On Windows the
+    feed's ffmpeg.exe is a shim whose child holds the pipes, so the whole tree is ended before they
+    are read (taskkill /T, as .github/scripts/ffmpeg_next_probe.py does) and no tool reports."""
+    note = ""
+    if os.name == "posix":
+        import signal
+        try:
+            rows = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,args="], capture_output=True, text=True, timeout=20).stdout
+        except (OSError, subprocess.SubprocessError):
+            rows = ""
+        hung = [int(r.split()[0]) for r in rows.splitlines() if len(r.split()) > 2 and r.split()[1] == str(child.pid)
+                and int(r.split()[0]) != child.pid and os.path.basename(r.split()[2]).startswith(("ffmpeg", "ffprobe"))]
+        for pid in hung:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if hung:
+            try:
+                out, err = child.communicate(timeout=FFMPEG_GRACE)
+                note = f"its ffmpeg/ffprobe (pid {', '.join(map(str, hung))}) was killed first: STDERR is the tool's own report of it\n"
+            except subprocess.TimeoutExpired:
+                note = f"the tool did not exit within {FFMPEG_GRACE} s of its ffmpeg/ffprobe being killed\n"
+        try:  # the rest of the group: a tool that did not exit, or a step it started next
+            os.killpg(child.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    else:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(child.pid)], capture_output=True)
+        note = "on Windows the whole tree is ended at once, so ffmpeg's own stderr is not here\n"
+    if child.returncode is None:
+        child.kill()
+        try:
+            out, err = child.communicate(timeout=FFMPEG_GRACE)
+        except subprocess.TimeoutExpired:
+            out, err = "", f"(the pipes were still held {FFMPEG_GRACE} s after the kill)"
+    return out or "", err or "", note
+
+
 def sh(*cmd, expect_fail=False, env=None, cwd=None):
     argv = [str(c) for c in cmd]
     posix = os.name == "posix"
@@ -171,15 +222,8 @@ def sh(*cmd, expect_fail=False, env=None, cwd=None):
         out, err = child.communicate(timeout=SH_LIMIT)
     except subprocess.TimeoutExpired:
         seen = _hung_state(child.pid) if posix else ""
-        if posix:  # the script's ffmpeg too: it is in the child's process group
-            import signal
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except OSError:
-                pass
-        child.kill()
-        out, err = child.communicate()
-        raise AssertionError(f"still running after {SH_LIMIT:.0f} s, killed: {argv}\n{seen}STDOUT:\n{out[-2000:]}\nSTDERR:\n{err[-2000:]}")
+        out, err, note = _stop_hung(child)  # the script's ffmpeg too: it is in the child's process group
+        raise AssertionError(f"still running after {SH_LIMIT:.0f} s, killed: {argv}\n{seen}{note}STDOUT:\n{out[-2000:]}\nSTDERR:\n{err[-2000:]}")
     proc = subprocess.CompletedProcess(argv, child.returncode, out, err)
     if expect_fail:
         assert proc.returncode != 0, f"expected failure but succeeded: {cmd}"
@@ -424,6 +468,22 @@ def stretches(values, test):
     return out
 
 
+def aac_track_samples(path):
+    """The samples an AAC track holds after its 1024-sample priming, the way the build states its
+    end: a short last packet (6.1), a short one that also states the samples dropped from its
+    frame (9.0), or a full last packet whose end only the MP4 edit list trims (9.1, #659; measured
+    on gyan.dev's 9.1 with twoloop, fast and the default coder alike). The packets give the count
+    on the first two and the decoder, which reads the edit list, on the third, so the written
+    length is the smaller of the two: a track too long or too short is that in both."""
+    packets = json.loads(sh("ffprobe", "-v", "error", "-ignore_editlist", "1", "-select_streams", "a:0", "-show_entries",
+                            "packet=duration:packet_side_data=discard_padding", "-of", "json", path).stdout)["packets"]
+    by_packets = sum(min(int(p["duration"]), 1024 - sum(int(s.get("discard_padding", 0)) for s in p.get("side_data_list", [])))
+                     for p in packets) - 1024
+    pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"],
+                         capture_output=True, check=True).stdout
+    return min(by_packets, len(pcm) // 2)
+
+
 def pcm_of(command, path, channels=1):
     """The samples a result's last command writes, as one array of 16-bit values: the command is
     run again with PCM in place of AAC (an AAC frame smears an edge over 1024 samples)."""
@@ -431,8 +491,12 @@ def pcm_of(command, path, channels=1):
     import shlex
     cmd = shlex.split(command)
     at = cmd.index("aac")
-    assert (cmd[at - 1], cmd[at + 1]) == ("-c:a", "-b:a"), cmd
-    cmd[at:at + 3], cmd[-1] = ["pcm_s16le"], str(path)
+    assert cmd[at - 1] == "-c:a", cmd
+    end = at + 1
+    if cmd[end:end + 1] == ["-aac_coder"]:  # named on FFmpeg 9.1 and later (#659): it goes with the AAC
+        end += 2
+    assert cmd[end] == "-b:a", cmd
+    cmd[at:end + 2], cmd[-1] = ["pcm_s16le"], str(path)
     sh(*cmd)
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", str(channels), "-f", "s16le", "-"],
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
@@ -685,6 +749,8 @@ class MediaFixtures(unittest.TestCase):
 
         # --- "real world" material: VFR, rotated phone clip, 5.1 audio, 10-bit HDR10 HEVC, long drifting pair
         cls.vfr = SHARED_OUT / "vfr.mp4"
+        # random(1) is seeded: its state (variable 1) starts at 0, so one FFmpeg version keeps the same
+        # frames on every run (#696); the generator itself changed between versions (6.1 vs 8.0)
         sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30", "-f", "lavfi", "-i", f"aevalsrc='{TONES}':s=48000",
            "-t", "12", "-vf", "select='gt(random(1)\\,0.3)'", "-fps_mode", "vfr",
@@ -754,7 +820,7 @@ class MediaFixtures(unittest.TestCase):
         clip = SHARED_OUT / "no_beats.mp4"
         if not clip.exists():
             sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-               "-f", "lavfi", "-i", "anoisesrc=amplitude=0.002:r=48000",
+               "-f", "lavfi", "-i", "anoisesrc=amplitude=0.002:r=48000:seed=1",
                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30",
                "-t", "12", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
                "-c:a", "aac", clip)

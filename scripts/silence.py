@@ -31,9 +31,9 @@ from _common import asr as _asr
 from _common.emit import warn
 from _common.words import _words_from_words_file
 from _common.runner import parse_json, replace_checked, same_file
-from _common import guard_sidecar, refuse_existing_outputs, refuse_unwritten_output, refuse_output_is_input, _check_output_path
+from _common import guard_sidecar, write_sidecar, refuse_existing_outputs, refuse_unwritten_output, refuse_output_is_input, _check_output_path
 from _common.emit import refuse
-from _common import detect_silences as detect, STATE, add_common, apply_common, default_output, die, emit, info, is_audio_output, print_json, probe, X264_PRESETS, measured_level_dbfs, fmt_secs
+from _common import detect_silences as detect, STATE, add_common, refuse_unread, apply_common, default_output, die, emit, info, is_audio_output, print_json, probe, X264_PRESETS, fmt_secs, run_analysis, require_tool
 from _common.decision import frame_rate, grid_at_or_after, stream_starts
 from _common.probe import PROBED_AUDIO, display_size, sound_clock
 from _common.emit import input_length
@@ -319,7 +319,6 @@ def cut_levels(path: str, tm: Dict[str, Any], duration: float,
     import array
     import math
     import tempfile
-    from _common import require_tool, run_analysis
     points = []
     for r in tm["removed"]:
         for t, edge in ((r["source_start"], "out"), (r["source_end"], "in")):
@@ -753,8 +752,12 @@ def main() -> int:
             kind="input")
     if args.max_cuts < 1:
         die("--max-cuts must be at least 1", kind="input")
-    if args.filler_list and not args.filler:
-        die("--filler-list reports what --filler would remove: pass --filler as well", kind="input")
+    asr = bool(args.transcribe) and (args.filler or by_sentence) and not args.words
+    refuse_unread(ap, args, [("words", args.filler or by_sentence, "with --filler or a --sentence-* flag"),
+                             ("transcribe", (args.filler or by_sentence) and not args.words,
+                              "with --filler or a --sentence-* flag, and without --words (which it would replace)"),
+                             ("engine", asr, "with --transcribe"), ("model", asr, "with --transcribe")]
+                  + [(d, args.filler, "with --filler") for d in ("filler_lang", "filler_words", "filler_extra", "filler_keep", "filler_pad", "filler_list")])
     meta = probe(args.input)
     if not meta.get("audio"):
         die("input has no audio stream to analyse")
@@ -869,14 +872,18 @@ def main() -> int:
         # Nothing under the threshold is a valid result, not a failure -- but an agent that only
         # sees "0 silences" tends to reach for raw ffmpeg next. Say what the floor actually is and
         # what threshold would bite, so the retry is a flag change, not a workaround.
-        level = measured_level_dbfs(args.input)
-        if level:
-            suggested = min(-5.0, round(level["mean_dbfs"] + 6.0))
-            summary["hint"] = (f"no passage sits below {args.threshold:g} dBFS for {args.min_silence:g}s; the track's mean level is "
-                               f"{level['mean_dbfs']:.1f} dBFS (peak {level['peak_dbfs']:.1f}). For a quiet-room recording try "
-                               f"--threshold {suggested:g}, or a shorter --min-silence")
-        else:
-            summary["hint"] = f"no passage sits below {args.threshold:g} dBFS for {args.min_silence:g}s; try a higher --threshold (e.g. -25) or a shorter --min-silence"
+        # The suggestion is the quietest stretch's peak plus 3 dB, the level silencedetect compares each
+        # sample with. 4.4.1 suggested the track's mean + 6 dB, and the mean is the speech: on a 20 s talk
+        # whose room sat above -35 that suggestion removed 18.8 s (#684). Peaks of 1024-sample blocks;
+        # the quietest run of blocks as long as --min-silence is the first pause a threshold would find.
+        found = run_analysis([require_tool("ffmpeg"), "-hide_banner", "-nostdin", "-i", args.input, "-map", f"0:{PROBED_AUDIO}", "-vn", "-af",
+                              "asetnsamples=n=1024,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.Peak_level:file=-", "-f", "null", "-"], check=False)
+        peaks = [float(line.split("=")[1]) for line in found.stdout.splitlines() if "Peak_level=" in line]
+        k = max(1, math.ceil(args.min_silence * (meta["audio"].get("sample_rate") or 48000) / 1024))
+        quiet = min((max(peaks[i:i + k]) for i in range(len(peaks) - k + 1)), default=math.inf)
+        summary["hint"] = f"no passage sits below {args.threshold:g} dBFS for {args.min_silence:g}s; " + (
+            f"the quietest {args.min_silence:g}s peaks at {quiet:.1f} dBFS. --threshold {min(-5, math.ceil(quiet + 3)):g} takes the pauses at that level "
+            "(see them with --list); if that is speech, there are no pauses to cut" if math.isfinite(quiet) else "try a higher --threshold (e.g. -25) or a shorter --min-silence")
         info("hint: " + summary["hint"])
 
     tm = time_map(held, duration)
@@ -945,12 +952,10 @@ def main() -> int:
         if not args.edl:
             return
         if not STATE.dry_run:  # the EDL is an artifact like the cut itself: a plan writes nothing
-            with open(args.edl, "w", encoding="utf-8") as fh:
-                on_frames = bool(video_out and frame_rate(meta))
-                for s, e in held:
-                    # a frame-time bound is written down to the millisecond, not rounded up past
-                    # its frame: cut.py --segments cuts at the first frame at or after it (#416 review)
-                    fh.write(f"{_edl_time(s, on_frames)}-{_edl_time(e, on_frames)}\n")
+            on_frames = bool(video_out and frame_rate(meta))
+            # a frame-time bound is written down to the millisecond, not rounded up past its frame:
+            # cut.py --segments cuts at the first frame at or after it (#416 review)
+            write_sidecar(args.edl, "".join(f"{_edl_time(s, on_frames)}-{_edl_time(e, on_frames)}\n" for s, e in held))
         info(f"wrote {args.edl}")
 
     if args.list or args.filler_list:

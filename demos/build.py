@@ -230,7 +230,7 @@ def build_fixtures(force=False):
     path = need("life.mp4")
     if path:
         ffmpeg("-f", "lavfi", "-i",
-               "life=size=80x45:rate=12:mold=32:ratio=0.1:death_color=#101030:life_color=#39ff88",
+               "life=size=80x45:rate=12:mold=32:ratio=0.1:seed=1:death_color=#101030:life_color=#39ff88",
                "-f", "lavfi", "-i", "aevalsrc='%s':s=48000" % MUSIC,
                "-t", "6", "-vf", "scale=1280:720:flags=neighbor,fps=30", "-c:v", "libx264",
                "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
@@ -534,7 +534,7 @@ def make_wave_compare(before, after, dest, font, labels=("BEFORE", "AFTER")):
     for idx, (src, c0, c1) in enumerate(((before, "0x6B7280", "0x9CA3AF"), (after, "0x17D16A", "0x38BDF8"))):
         pic = OUT / ("%s_wave%d.png" % (dest.stem, idx))
         ffmpeg("-i", str(src),
-               "-f", "lavfi", "-i", "gradients=s=%dx%d:c0=%s:c1=%s:x0=0:y0=%d:x1=%d:y1=%d:n=2:speed=0.00001:d=1"
+               "-f", "lavfi", "-i", "gradients=s=%dx%d:c0=%s:c1=%s:x0=0:y0=%d:x1=%d:y1=%d:n=2:speed=0.00001:seed=1:d=1"
                % (CELL_W, CELL_H, c0, c1, CELL_H // 2, CELL_W - 1, CELL_H // 2),
                "-f", "lavfi", "-i", "color=c=0x0B0C0F:s=%dx%d:d=1" % (CELL_W, CELL_H),
                "-filter_complex",
@@ -848,6 +848,14 @@ def demo_bgm_ducking(ctx):
     return before, after
 
 
+def demo_bed_start(ctx):
+    before = FIX / "motion.mp4"
+    after = ctx.path("after.mp4")
+    ctx.script("audio.py", before, "--music", FIX / "music.m4a", "--music-start", "2",
+               "--music-volume", "0", "-o", after)
+    return before, after
+
+
 def demo_tempo_exact_length(ctx):
     """The music bed 1.25x faster at the same pitch, resampled to 44.1 kHz and ended on an exact
     sample count (4 s at that rate); the output is PCM so the count is the file's own."""
@@ -913,7 +921,10 @@ def demo_render_project(ctx):
     timeline = ctx.path("timeline.otio")
     ctx.script("render.py", FIX / "project.json", "--export-timeline", timeline)
     ctx.expect(timeline, "render.py --export-timeline")
-    ctx.note("the same project also opens in an editor: --export-timeline writes .otio / .fcpxml / .edl")
+    xmeml = ctx.path("timeline.xml")
+    ctx.script("render.py", FIX / "project.json", "--export-timeline", xmeml)
+    ctx.expect(xmeml, "render.py --export-timeline XMEML")
+    ctx.note("the same project also opens in an editor: .xml is Premiere/Resolve XMEML; .otio / .fcpxml / .edl remain available")
     return before, after
 
 
@@ -1832,6 +1843,9 @@ _ROWS = [
     ("bgm_ducking", AUDIO, "Music bed with ducking",
      "The bed drops by 12 dB whenever the speech-like track is active and comes back up in the pauses.",
      demo_bgm_ducking, "wave", None),
+    ("bed_start", AUDIO, "Music bed placed at an exact time",
+     "The added music is absent for the first 2 seconds of the 8-second mix and comes in from there.",
+     demo_bed_start, "wave", None),
     ("tempo_exact_length", AUDIO, "Faster at the same pitch, to an exact length",
      "The bed plays 1.25x faster without its pitch moving, resampled to 44.1 kHz, and is cut at sample 176400 (4 s): "
      "the right-hand plot holds more of the bed's pulses in half the time. The result's length_samples step counts the written samples.",

@@ -20,7 +20,7 @@ import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fixtures import MediaFixtures, OUT, ROOT, SCRIPTS, TONES, _no_fontconfig, integrated_lufs, script, sh, tiny_clip  # noqa: E402
+from _fixtures import aac_track_samples, MediaFixtures, OUT, ROOT, SCRIPTS, TONES, _no_fontconfig, integrated_lufs, script, sh, tiny_clip  # noqa: E402
 from _common import font_for_script, probe, shell_quote  # noqa: E402
 
 
@@ -367,6 +367,12 @@ class OrchestrationTests(MediaFixtures):
         self.assertEqual(len(join_cmd), 1, data["commands"])
         self.assertNotIn("libx264", join_cmd[0])
         self.assertTrue(any("clip00.wav does not exist yet" in c for c in data["commands"]), data["commands"])
+        # a project with no transition still crossfades 0.5 s: join.py's own default became none
+        # (#681), and render.py names the project's fade to it (and passes no --duration with none)
+        proj.write_text(json.dumps({"output": str(OUT / "render_pending_audio.wav"),
+                                    "clips": [{"src": str(self.mic), "in": "0.5", "out": "2"}, {"src": str(self.mic)}]}), encoding="utf-8")
+        data = json.loads(script("render.py", proj, "--dry-run", "--json").stdout)
+        self.assertEqual(len([c for c in data["commands"] if "acrossfade=" in c]), 1, data["commands"])
         # a trimmed video clip (clip00.mp4, pending) next to an untrimmed .wav is the audio/video
         # mix the real run refuses: the plan refuses it too, for that reason, not as an audio join
         # that cannot fill render's joined.mp4
@@ -561,14 +567,7 @@ class OrchestrationTests(MediaFixtures):
                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", path)
             return path
 
-        def track_samples(path):
-            packets = json.loads(sh("ffprobe", "-v", "error", "-ignore_editlist", "1", "-select_streams", "a:0", "-show_entries",
-                                    "packet=duration:packet_side_data=discard_padding", "-of", "json", path).stdout)["packets"]
-            # the end of the track is a short last packet (6.1), a short one that also states the
-            # samples dropped from its frame (9.0), or a full one that states them (9.1, #659): a
-            # packet holds the smaller of its duration and its 1024-sample frame less the drop
-            return sum(min(int(p["duration"]), 1024 - sum(int(s.get("discard_padding", 0)) for s in p.get("side_data_list", [])))
-                       for p in packets) - 1024
+        track_samples = aac_track_samples
 
         def frames(path):
             return int(sh("ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
@@ -635,18 +634,22 @@ class OrchestrationTests(MediaFixtures):
     # ------------------------------------------------------------ 1.18.0: --switch energy / --edl
     def _loud_cams(self):
         """Two cameras on one reference timeline: camA loud 0-6s / quiet 6-12s, camB the reverse
-        -- --switch energy should pick camA for the first half and camB for the second."""
+        -- --switch energy should pick camA for the first half and camB for the second.
+
+        Both hear one scene (the same seeded noise in irregular bursts), each 6 dB louder in its
+        own half, so the alignment finds 0 s (#659). The earlier pair shared no sound (a 440 Hz
+        tone each, loud and quiet swapped): the alignment put camB 6.017 s late, lining up the two
+        loud halves, and the late picks were a tie between two equally quiet tones that an
+        encoder change decided (FFmpeg 9.1 picked camA from 10.25 s)."""
         camA = OUT / "mc_energy_a.mp4"
         camB = OUT / "mc_energy_b.mp4"
         if not camA.exists():
-            sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
-               "-i", "testsrc2=size=160x90:rate=30", "-f", "lavfi",
-               "-i", "aevalsrc='0.8*sin(2*PI*440*t)*lt(t\\,6)+0.01*sin(2*PI*440*t)*gt(t\\,6)':s=48000",
-               "-t", "12", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", camA)
-            sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
-               "-i", "testsrc2=size=160x90:rate=30,hue=h=90", "-f", "lavfi",
-               "-i", "aevalsrc='0.01*sin(2*PI*440*t)*lt(t\\,6)+0.8*sin(2*PI*440*t)*gt(t\\,6)':s=48000",
-               "-t", "12", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", camB)
+            for path, hue, first, second in ((camA, "", 1, 0.5), (camB, ",hue=h=90", 0.5, 1)):
+                sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                   "-i", f"testsrc2=size=160x90:rate=30{hue}", "-f", "lavfi",
+                   "-i", "anoisesrc=seed=7:color=pink:sample_rate=48000:amplitude=0.5",
+                   "-af", f"volume='(0.1+0.9*lt(mod(1.3*t*t\\,1)\\,0.2))*if(lt(t\\,6)\\,{first}\\,{second})':eval=frame",
+                   "-t", "12", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", path)
         return camA, camB
 
     def test_multicam_switch_energy_picks_the_loudest_camera(self):
@@ -655,6 +658,7 @@ class OrchestrationTests(MediaFixtures):
         data = json.loads(script("multicam.py", camA, camB, "--switch", "energy", "--min-shot", "1",
                                  "--fast", "-o", out, "--json").stdout)
         self.assertEqual(data["switch_mode"], "energy")
+        self.assertAlmostEqual(data["offsets_seconds"][1], 0.0, delta=0.05, msg="the fixture's cameras share a timeline")
         cams_by_time = {}
         for s, e, c in data["cuts"]:
             cams_by_time[(s + e) / 2] = c
@@ -1068,7 +1072,7 @@ class OrchestrationTests(MediaFixtures):
             "fit": {"duration": 3.5, "method": "trim"},
             "captions": {"srt": srt.name, "font": "DejaVu Sans", "position": "top", "bold": True, "box": True},
             "graphics": [{"template": "lower-third", "name": "Ada", "title": "Analyst", "start": 0, "end": 2},
-                         {"template": "title", "title": "T", "subtitle": "S", "start": 0, "end": 1, "position": "top-left"}],
+                         {"template": "title", "title": "T", "subtitle": "S", "start": 0, "end": 1}],
             "overlays": [{"image": logo.name, "position": "bottom-right", "opacity": 0.5, "scale": 80},
                          {"logo": True, "start": 0, "end": 1},
                          {"text": "txt", "font_size": 24, "margin": 12, "box": True}],
@@ -2387,11 +2391,14 @@ class OrchestrationTests(MediaFixtures):
         """1.11.0: SKILL.md is the file every session loads, so its size is a real per-run cost.
         The two-tier split (long-form prose in references/gotchas.md, one line plus an anchor
         here) brought it from 362 lines / 37.8 KB to under this ceiling; a new rule belongs in a
-        references/ file with a one-line pointer, not in an ever-growing SKILL.md."""
+        references/ file with a one-line pointer, not in an ever-growing SKILL.md. #687: the ceiling
+        was 220 lines and 30,000 bytes until the table kept only the rows whose command is not the
+        obvious one (the rest are in references/requests.md); it came down to 175 lines / 14.8 KB, and
+        the ceiling came down with it so the table cannot grow back."""
         text = (ROOT / "SKILL.md").read_text(encoding="utf-8")
         lines, size = len(text.splitlines()), len(text.encode("utf-8"))
-        self.assertLessEqual(lines, 220, f"SKILL.md is {lines} lines; move detail to references/")
-        self.assertLessEqual(size, 30000, f"SKILL.md is {size} bytes; move detail to references/")
+        self.assertLessEqual(lines, 180, f"SKILL.md is {lines} lines; move detail to references/")
+        self.assertLessEqual(size, 16_000, f"SKILL.md is {size} bytes; move detail to references/")
         gotchas = (ROOT / "references" / "gotchas.md").read_text(encoding="utf-8")
         # every "details:" pointer resolves to a real heading in the file it names
         for anchor in re.findall(r"references/gotchas\.md#([a-z0-9-]+)", text):
@@ -2815,22 +2822,23 @@ class CommonFacadeTests(unittest.TestCase):
         self.assertEqual(runner.__file__, before)
         self.assertTrue(callable(_common.emit) and callable(_common.probe))
 
-    def test_an_aac_track_is_written_with_the_older_coder_from_ffmpeg_9_1(self):
-        """#659: FFmpeg 9.1 made a new coder the AAC encoder's default and it never returns on some
-        sound (mono at 192k behind 0.1 s or 2.5 s of silence: `sync.py --replace-audio` ran to its
-        time limit on Windows, a file of 48 bytes). Every command passes run(), which from 9.1 on
-        names the coder that was the default before; older builds get the command they always got,
-        and a command that names a coder keeps it."""
+    def test_an_aac_track_names_the_coder_that_ends_from_ffmpeg_9_1(self):
+        """#659: FFmpeg 9.1's AAC encoder never returns on some mono sound with its new default coder
+        (`sync.py --replace-audio` ran to its time limit on Windows, a file of 48 bytes) and with
+        `twoloop`, the default until 9.0 (fit.py --method speed 0.91x and speedramp.py 2x ran past
+        900 s). Every command passes run(), which from 9.1 on names `fast`, the coder that ended on
+        every case; older builds get the command they always got, and a command that names a coder
+        keeps it."""
         from unittest import mock
         from _common import runner
         cmd = ["ffmpeg", "-i", "a.mp4", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "o.mp4"]
-        self.assertEqual(runner.pin_aac_coder(cmd, (9, 1)), cmd[:7] + ["-aac_coder", "twoloop"] + cmd[7:])
-        self.assertEqual(runner.pin_aac_coder(cmd, (10, 0))[7:9], ["-aac_coder", "twoloop"])
+        self.assertEqual(runner.pin_aac_coder(cmd, (9, 1)), cmd[:7] + ["-aac_coder", "fast"] + cmd[7:])
+        self.assertEqual(runner.pin_aac_coder(cmd, (10, 0))[7:9], ["-aac_coder", "fast"])
         self.assertEqual(runner.pin_aac_coder(cmd, (9, 0)), cmd)
         self.assertEqual(runner.pin_aac_coder(cmd, (0, 0)), cmd, "an unreadable version takes the older spelling")
         two = ["ffmpeg", "-i", "a.mov", "-c:a:0", "aac", "-acodec", "aac", "-codec:a:1", "aac", "o.mov"]
-        self.assertEqual(runner.pin_aac_coder(two, (9, 1)).count("twoloop"), 3)
-        named = cmd[:7] + ["-aac_coder", "fast"] + cmd[7:]
+        self.assertEqual(runner.pin_aac_coder(two, (9, 1)).count("fast"), 3)
+        named = cmd[:7] + ["-aac_coder", "twoloop"] + cmd[7:]
         self.assertEqual(runner.pin_aac_coder(named, (9, 1)), named)
         for other in (["ffmpeg", "-i", "a.mp4", "-c:a", "libopus", "o.mkv"], ["ffmpeg", "-i", "a.mp4", "-c", "copy", "o.mp4"]):
             self.assertEqual(runner.pin_aac_coder(other, (9, 1)), other)
@@ -2840,12 +2848,65 @@ class CommonFacadeTests(unittest.TestCase):
             OUT.mkdir(parents=True, exist_ok=True)
             src = tiny_clip(OUT / "pin_coder_src.mp4", "color=c=red:s=160x120:r=25", audio=True)
             runner.run(["ffmpeg", "-y", "-i", str(src), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", str(OUT / "pin_coder.mp4")], quiet=True)
-            self.assertIn("-c:a aac -aac_coder twoloop -b:a 192k", runner.STATE.commands[-1])
+            self.assertIn("-c:a aac -aac_coder fast -b:a 192k", runner.STATE.commands[-1])
+
+
+class TimelineValidationTests(unittest.TestCase):
+    """Pure-Python regression tests for timeline.build() and render.validate_project() numeric guards."""
+
+    def test_refuses_negative_transition_duration_and_invalid_speed_or_frame_fields(self):
+        from _common import timeline as tl_mod
+        import render
+
+        probes = {
+            f"/m/{name}": {"duration": 8, "video": {"fps": 30.0, "width": 1280, "height": 720},
+                           "audio": {"sample_rate": 48000, "channels": 2}}
+            for name in ("a.mp4", "b.mp4")
+        }
+        rel = lambda p: f"/m/{p}"  # noqa: E731
+        for proj, word in (
+            ({"clips": [{"src": "a.mp4"}, {"src": "b.mp4"}],
+              "transition": {"type": "fade", "duration": -1.0}}, "transition.duration"),
+            ({"clips": [{"src": "a.mp4", "speed": ""}]}, "clips[0].speed"),
+            ({"clips": [{"src": "a.mp4", "speed": -1}]}, "clips[0].speed"),
+            ({"clips": [{"src": "a.mp4"}], "frame": {"fps": 0}}, "frame.fps"),
+            ({"clips": [{"src": "a.mp4"}], "frame": {"width": 0}}, "frame"),
+            ({"clips": [{"src": "a.mp4"}], "frame": {"height": 0.5}}, "frame"),
+        ):
+            with self.subTest(proj=proj):
+                with self.assertRaises(tl_mod.TimelineError) as ctx:
+                    tl_mod.build(proj, probes, rel)
+                self.assertIn(word, str(ctx.exception))
+
+        # transition.duration == 0 remains valid (zero-length cut).
+        tl_zero = tl_mod.build({"clips": [{"src": "a.mp4"}, {"src": "b.mp4"}],
+                                "transition": {"type": "fade", "duration": 0}}, probes, rel)
+        self.assertEqual(tl_zero["transition_frames"], 0)
+
+        # Per docs/design-decisions.md, speed 0 / 0.0 / "0" means "no speed change" (1.0) everywhere.
+        for zero_speed in (0, 0.0, "0"):
+            with self.subTest(zero_speed=zero_speed):
+                tl_spd = tl_mod.build({"clips": [{"src": "a.mp4", "speed": zero_speed}]}, probes, rel)
+                self.assertEqual(tl_spd["clips"][0]["speed"], 1.0)
+                render.validate_project({"clips": [{"src": "a.mp4", "speed": zero_speed}]})
+                removed, head, reason = render._trim(
+                    {"clips": [{"src": "a.mp4", "in": 0, "out": 10, "speed": zero_speed}]},
+                    {"clips": [{"src": "a.mp4", "in": 2, "out": 8, "speed": zero_speed}]},
+                    10.0,
+                )
+                self.assertIsNone(reason)
+                self.assertEqual(head, 2.0)
+                self.assertEqual(removed, [[0.0, 2.0], [8.0, 10.0]])
+
+        for bad_speed in ("", -1):
+            with self.subTest(render_speed=bad_speed):
+                with self.assertRaises(SystemExit):
+                    render.validate_project({"clips": [{"src": "a.mp4", "speed": bad_speed}]})
 
 
 class TimelineExportTests(unittest.TestCase):
     """2.1: render.py --export-timeline writes the project's cut as an editor timeline (EDL,
-    FCPXML, OTIO) instead of rendering it. The arithmetic is the contract: every format must put
+    FCPXML, XMEML, OTIO) instead of rendering it. The arithmetic is the contract: every format must put
     the same frames on the same timeline positions render.py's own join would, dissolves included,
     and whatever an editor timeline cannot carry is named in `not_exported`, never dropped."""
 
@@ -2878,6 +2939,27 @@ class TimelineExportTests(unittest.TestCase):
         self.assertEqual(c["record_in"], a["visible"] + b["visible"])
         # b's window: from its visible start minus trim_head, for 15 frames; a's media covers it
         self.assertEqual(a["visible"] + a["trim_tail"], a["length"])
+
+    def test_build_refuses_a_dissolve_outside_the_sequence(self):
+        tl_mod = self._tl()
+        probes = self._probes(**{"a.mp4": 0.3, "b.mp4": 0.3})
+        with self.assertRaisesRegex(tl_mod.TimelineError, r"clip 0 \(a\.mp4\) is shorter than its transitions"):
+            tl_mod.build({"clips": [{"src": "a.mp4"}, {"src": "b.mp4"}],
+                          "transition": {"type": "fade", "duration": 0.5}}, probes,
+                         lambda p: f"/m/{p}")
+        probes = self._probes(**{"a.mp4": 1, "b.mp4": 16 / 30, "c.mp4": 16 / 30, "d.mp4": 0.3})
+        with self.assertRaisesRegex(tl_mod.TimelineError, r"clip 3 \(d\.mp4\) is shorter than its transitions"):
+            tl_mod.build({"clips": [{"src": f"{name}.mp4"} for name in "abcd"],
+                          "transition": {"type": "fade", "duration": 0.5}}, probes,
+                         lambda p: f"/m/{p}")
+
+    def test_build_refuses_overlapping_adjacent_dissolves(self):
+        tl_mod = self._tl()
+        probes = self._probes(**{"a.mp4": 0.5, "b.mp4": 20 / 30, "c.mp4": 0.5})
+        with self.assertRaisesRegex(tl_mod.TimelineError, r"clip 1 \(b\.mp4\) is shorter than its transitions"):
+            tl_mod.build({"clips": [{"src": "a.mp4"}, {"src": "b.mp4"}, {"src": "c.mp4"}],
+                          "transition": {"type": "fade", "duration": 0.5}}, probes,
+                         lambda p: f"/m/{p}")
 
     def test_a_half_frame_position_rounds_up(self):
         """#638, velisa/timebase@1 TB-4: a position at an exact half frame rounds up, floor(x + 1/2), as
@@ -3007,6 +3089,14 @@ class TimelineExportTests(unittest.TestCase):
         probes = self._probes(**{"a.mp4": 6})
         tl = tl_mod.build({"clips": [{"src": "a.mp4", "in": 1, "out": 10}]}, probes, lambda p: f"/m/{p}")
         self.assertEqual((tl["clips"][0]["src_out"], tl["total"]), (180, 150))
+        import xml.etree.ElementTree as ET
+        xclip = ET.fromstring(tl_mod.to_xmeml(tl)).find("./sequence/media/video/track/clipitem")
+        fclip = ET.fromstring(tl_mod.to_fcpxml(tl)).find("./library/event/project/sequence/spine/asset-clip")
+        from fractions import Fraction
+        fcp_out = (Fraction(fclip.get("start")[:-1]) + Fraction(fclip.get("duration")[:-1])) * tl["rate"]
+        self.assertEqual((int(xclip.findtext("out")), int(fcp_out)), (180, 180))
+        self.assertEqual((fclip.get("start"), fclip.get("duration")), ("1s", "5s"))
+        self.assertIn(" C        00:00:01:00 00:00:06:00 ", tl_mod.to_edl(tl))
         self.assertTrue(any("past the end of a.mp4" in n for n in tl["notes"]), tl["notes"])
         with self.assertRaisesRegex(tl_mod.TimelineError, "past the end"):
             tl_mod.build({"clips": [{"src": "a.mp4", "in": 6, "out": 10}]}, probes, lambda p: f"/m/{p}")
@@ -3032,6 +3122,180 @@ class TimelineExportTests(unittest.TestCase):
         self.assertEqual(tl_mod.exact_rate(29.97), Fraction(30000, 1001))
         self.assertEqual(tl_mod.exact_rate(23.976), Fraction(24000, 1001))
         self.assertEqual(tl_mod.exact_rate(25.0), Fraction(25))
+        probes = self._probes(**{"a.mp4": 2})
+        probes["/m/a.mp4"]["video"]["fps"] = 12.5
+        tl = tl_mod.build({"frame": {"fps": 30}, "clips": [{"src": "a.mp4"}]}, probes, lambda p: f"/m/{p}")
+        self.assertTrue(tl_mod.to_fcpxml(tl))
+        with self.assertRaisesRegex(tl_mod.TimelineError, r"12\.5 for a\.mp4.*\.fcpxml or \.otio"):
+            tl_mod.to_xmeml(tl)
+
+    def test_xmeml_file_rate_accepts_probe_jitter_but_not_an_unrepresentable_rate(self):
+        import xml.etree.ElementTree as ET
+        tl_mod = self._tl()
+        probes = self._probes(**{"phone.mp4": 2})
+        probes["/m/phone.mp4"]["video"]["fps"] = 30.007
+        tl = tl_mod.build({"frame": {"fps": 30}, "clips": [{"src": "phone.mp4"}]}, probes,
+                          lambda p: f"/m/{p}")
+        file = ET.fromstring(tl_mod.to_xmeml(tl)).find(".//file[pathurl]")
+        self.assertEqual((file.findtext("rate/timebase"), file.findtext("rate/ntsc")), ("30", "FALSE"))
+        probes["/m/phone.mp4"]["video"]["fps"] = 24.975
+        tl = tl_mod.build({"frame": {"fps": 25}, "clips": [{"src": "phone.mp4"}]}, probes,
+                          lambda p: f"/m/{p}")
+        with self.assertRaisesRegex(tl_mod.TimelineError, r"24\.975 for phone\.mp4.*\.fcpxml or \.otio"):
+            tl_mod.to_xmeml(tl)
+        probes["/m/phone.mp4"]["video"]["fps"] = 12.5
+        tl = tl_mod.build({"frame": {"fps": 30}, "clips": [{"src": "phone.mp4"}]}, probes,
+                          lambda p: f"/m/{p}")
+        with self.assertRaisesRegex(tl_mod.TimelineError, r"12\.5 for phone\.mp4.*\.fcpxml or \.otio"):
+            tl_mod.to_xmeml(tl)
+
+    def test_xmeml_uses_the_nominal_ntsc_timebase_above_500_fps(self):
+        import xml.etree.ElementTree as ET
+        tl_mod = self._tl()
+        for fps, timebase in ((1002000 / 1001, "1002"), (30000 / 1001, "30"), (60000 / 1001, "60")):
+            with self.subTest(fps=fps):
+                probes = self._probes(**{"a.mp4": 1})
+                probes["/m/a.mp4"]["video"]["fps"] = fps
+                tl = tl_mod.build({"frame": {"fps": fps}, "clips": [{"src": "a.mp4"}]},
+                                  probes, lambda p: f"/m/{p}")
+                rate = ET.fromstring(tl_mod.to_xmeml(tl)).find("./sequence/rate")
+                self.assertEqual((rate.findtext("timebase"), rate.findtext("ntsc")), (timebase, "TRUE"))
+
+    def test_xmeml_file_duration_rounds_once_at_the_source_rate(self):
+        import xml.etree.ElementTree as ET
+        tl_mod = self._tl()
+        probes = self._probes(**{"a.mp4": 61 / 60})
+        probes["/m/a.mp4"]["video"]["fps"] = 60.0
+        tl = tl_mod.build({"frame": {"fps": 24}, "clips": [{"src": "a.mp4"}]}, probes,
+                          lambda p: f"/m/{p}")
+        self.assertEqual(tl["clips"][0]["media_frames"], 24, "the other writers keep the sequence-grid count")
+        file = ET.fromstring(tl_mod.to_xmeml(tl)).find(".//file[pathurl]")
+        self.assertEqual(file.findtext("duration"), "61")
+
+    def test_xmeml_pathurl_changes_only_a_local_file_url(self):
+        tl_mod = self._tl()
+        self.assertEqual(tl_mod._xmeml_pathurl("file:///C:/a.mp4"), "file://localhost/C:/a.mp4")
+        self.assertEqual(tl_mod._xmeml_pathurl("file://server/share/a.mp4"), "file://server/share/a.mp4")
+
+    def test_xmeml_refuses_speed_above_time_remaps_maximum(self):
+        import xml.etree.ElementTree as ET
+        tl_mod = self._tl()
+        tl = tl_mod.build({"clips": [{"src": "a.mp4", "speed": 100.01}]}, self._probes(**{"a.mp4": 8}),
+                          lambda p: f"/m/{p}")
+        with self.assertRaisesRegex(tl_mod.TimelineError, r"100\.01x.*maximum 100x.*\.fcpxml or \.otio"):
+            tl_mod.to_xmeml(tl)
+        tl = tl_mod.build({"clips": [{"src": "a.mp4", "speed": 1.23456789}]}, self._probes(**{"a.mp4": 8}),
+                          lambda p: f"/m/{p}")
+        speed = ET.fromstring(tl_mod.to_xmeml(tl)).find(".//parameter[parameterid='speed']/value")
+        self.assertEqual(speed.text, "123.456789")
+
+    def test_xmeml_names_start_quantization_in_source_frames(self):
+        from fractions import Fraction
+        import xml.etree.ElementTree as ET
+        tl_mod = self._tl()
+        probes = self._probes(**{"a.mp4": 4, "b.mp4": 4})
+        for meta in probes.values():
+            meta["video"]["fps"] = 25.0
+        rel = lambda p: f"/m/{p}"  # noqa: E731
+
+        exact = tl_mod.build({"clips": [{"src": "a.mp4", "in": 1 / 25, "out": 3 / 25, "speed": 0.5}],
+                              "transition": {"type": "none"}}, probes, rel)
+        exact_clip = ET.fromstring(tl_mod.to_xmeml(exact)).find("./sequence/media/video/track/clipitem")
+        exact_range = tuple(Fraction(int(exact_clip.findtext(k))) * Fraction(exact["clips"][0]["speed"])
+                            for k in ("in", "out"))
+        self.assertEqual(exact_range, (Fraction(1), Fraction(3)))
+        self.assertFalse(any("XMEML states its start" in note for note in exact["notes"]), exact["notes"])
+
+        shifted = tl_mod.build({"clips": [{"src": "a.mp4", "in": 0, "out": 1},
+                                           {"src": "b.mp4", "in": 1, "out": 3, "speed": 100}],
+                                "transition": {"type": "none"}}, probes, rel)
+        shifted_clip = ET.fromstring(tl_mod.to_xmeml(shifted)).findall("./sequence/media/video/track/clipitem")[1]
+        shifted_range = tuple(Fraction(int(shifted_clip.findtext(k))) * Fraction(shifted["clips"][1]["speed"])
+                              for k in ("in", "out"))
+        self.assertEqual((shifted["clips"][1]["src_in"], shifted["clips"][1]["src_out"]), (25, 75))
+        self.assertEqual(shifted_range, (Fraction(0), Fraction(100)))
+        self.assertIn("clips[1] (b.mp4) at 100x: XMEML states its start on the 100x frame grid, 25 source frames "
+                      "before the project's in point; .fcpxml and .otio avoid this additional speed-grid rounding",
+                      tl_mod.summary(shifted, "xmeml")["notes"])
+
+        fast_source = self._probes(**{"a.mp4": 4})
+        fast_source["/m/a.mp4"]["video"]["fps"] = 60.0
+        shifted = tl_mod.build({"frame": {"fps": 24}, "clips": [{"src": "a.mp4", "in": 1 / 24, "out": 1,
+                                                                   "speed": 1.5}]}, fast_source, rel)
+        tl_mod.to_xmeml(shifted)
+        self.assertTrue(any("1.25 source frames after" in note for note in shifted["notes"]), shifted["notes"])
+
+    def test_xmeml_notes_a_subframe_requested_start_shift(self):
+        tl_mod = self._tl()
+        slow_source = self._probes(**{"a.mp4": 4})
+        slow_source["/m/a.mp4"]["video"]["fps"] = 60.0
+        shifted = tl_mod.build({"frame": {"fps": 24}, "clips": [{"src": "a.mp4", "in": 1 / 60, "out": 1,
+                                                                   "speed": 2}]}, slow_source, lambda p: f"/m/{p}")
+        tl_mod.to_xmeml(shifted)
+        self.assertTrue(any("1 source frames before" in note for note in shifted["notes"]), shifted["notes"])
+        self.assertTrue(any(".fcpxml and .otio avoid this additional speed-grid rounding" in note
+                            for note in shifted["notes"]), shifted["notes"])
+        self.assertFalse(any("keep it exact" in note for note in shifted["notes"]), shifted["notes"])
+
+    def test_xmeml_keeps_an_unknown_duration_source_window_valid(self):
+        import xml.etree.ElementTree as ET
+        tl_mod = self._tl()
+        for speed, expected in ((1, (30, 90)), (2, (15, 45))):
+            with self.subTest(speed=speed):
+                probes = self._probes(**{"a.mp4": 2})
+                probes["/m/a.mp4"].pop("duration")
+                tl = tl_mod.build({"frame": {"fps": 30}, "clips": [{"src": "a.mp4", "in": 1, "out": 3,
+                                                                       "speed": speed}]}, probes, lambda p: f"/m/{p}")
+                root = ET.fromstring(tl_mod.to_xmeml(tl))
+                clip = root.find("./sequence/media/video/track/clipitem")
+                source_in, source_out, duration = (int(clip.findtext(k)) for k in ("in", "out", "duration"))
+                self.assertEqual((source_in, source_out), expected)
+                self.assertGreaterEqual(source_in, 0)
+                self.assertLessEqual(source_out, duration)
+                self.assertLessEqual(speed * source_out, int(clip.findtext("file/duration")))
+                self.assertEqual(int(clip.findtext("end")) - int(clip.findtext("start")), tl["total"])
+
+        probes = self._probes(**{"a.mp4": 2})
+        probes["/m/a.mp4"].pop("duration")
+        tl = tl_mod.build({"frame": {"fps": 30}, "transition": {"type": "none"},
+                           "clips": [{"src": "a.mp4", "in": 0, "out": 1},
+                                     {"src": "a.mp4", "in": 4, "out": 6}]}, probes, lambda p: f"/m/{p}")
+        clips = ET.fromstring(tl_mod.to_xmeml(tl)).findall("./sequence/media/video/track/clipitem")
+        self.assertEqual([int(c.findtext("out")) for c in clips], [30, 180])
+        self.assertEqual(int(clips[0].findtext("file/duration")), 180)
+
+    def test_xmeml_retimed_out_does_not_exceed_duration(self):
+        import xml.etree.ElementTree as ET
+        tl_mod = self._tl()
+        probes = self._probes(**{"a.mp4": 302 / 30})
+        tl = tl_mod.build({"clips": [{"src": "a.mp4", "in": 151 / 30, "out": 302 / 30, "speed": 2}]},
+                          probes, lambda p: f"/m/{p}")
+        clip = ET.fromstring(tl_mod.to_xmeml(tl)).find("./sequence/media/video/track/clipitem")
+        self.assertEqual(tuple(int(clip.findtext(k)) for k in ("in", "out", "duration")), (75, 151, 151))
+        self.assertEqual((int(clip.findtext("end")) - int(clip.findtext("start")), tl["total"]), (76, 76))
+        self.assertTrue(any("1 source frames before" in note for note in tl["notes"]), tl["notes"])
+
+        probes = self._probes(**{"a.mp4": 1.062499})
+        tl = tl_mod.build({"frame": {"fps": 24},
+                           "clips": [{"src": "a.mp4", "in": 0, "out": 1.0625, "speed": 0.5}]},
+                          probes, lambda p: f"/m/{p}")
+        clip = ET.fromstring(tl_mod.to_xmeml(tl)).find("./sequence/media/video/track/clipitem")
+        self.assertEqual(tuple(int(clip.findtext(k)) for k in ("in", "out", "duration")), (0, 50, 50))
+        self.assertFalse(any("past the end of a.mp4" in note for note in tl["notes"]), tl["notes"])
+
+    def test_timeline_refuses_a_video_only_music_bed(self):
+        tl_mod = self._tl()
+        probes = self._probes(**{"a.mp4": 2, "bed.mp4": 1})
+        probes["/m/bed.mp4"].pop("audio")
+        with self.assertRaisesRegex(tl_mod.TimelineError, r"music bed\.mp4 has no audio stream"):
+            tl_mod.build({"clips": [{"src": "a.mp4"}], "audio": {"music": "bed.mp4"}}, probes,
+                         lambda p: f"/m/{p}")
+        probes["/m/bed.mp4"]["audio"] = {"channels": 2}
+        self.assertTrue(tl_mod.build({"clips": [{"src": "a.mp4"}], "audio": {"music": "bed.mp4"}},
+                                     probes, lambda p: f"/m/{p}")["music"])
+        probes["/m/bed.mp4"].pop("video")
+        self.assertTrue(tl_mod.build({"clips": [{"src": "a.mp4"}], "audio": {"music": "bed.mp4"}},
+                                     probes, lambda p: f"/m/{p}")["music"])
 
     def test_times_are_read_with_the_render_grammar(self):
         """Clip in/out and chapter times in the forms render.py's own stages take ("0:01",
@@ -3200,6 +3464,11 @@ class TimelineExportTests(unittest.TestCase):
                "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", d / name)
         sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000",
            "-t", "30", "-c:a", "aac", d / "bed.m4a")
+        sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000",
+           "-t", "2", "-c:a", "aac", d / "voice.m4a")
+        sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=25",
+           "-t", "3", "-timecode", "01:00:00:00", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+           d / "tc25.mov")
         cls.project = d / "p.json"
         cls.project.write_text(json.dumps({
             "output": "final.mp4",
@@ -3215,8 +3484,100 @@ class TimelineExportTests(unittest.TestCase):
         doc = json.loads(script("render.py", self.project, "--export-timeline", out, "--json", *extra).stdout)
         return out, doc
 
+    def test_timeline_export_refuses_the_project_file_even_with_overwrite(self):
+        project = self.dir / "timeline-project.xml"
+        project.write_text(json.dumps({"clips": [{"src": "a.mp4", "in": 0, "out": 1}]}), encoding="utf-8")
+        kept = project.read_bytes()
+        refused = subprocess.run([sys.executable, str(SCRIPTS / "render.py"), str(project),
+                                  "--export-timeline", str(project), "--overwrite", "--json"],
+                                 capture_output=True, text=True)
+        self.assertEqual(project.read_bytes(), kept)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertEqual(json.loads(refused.stdout)["error"]["reason"], "output_is_input")
+
+    def test_timeline_export_refuses_a_hard_link_to_a_source_even_with_overwrite(self):
+        source = self.dir / "timeline-hard-source.mp4"
+        shutil.copyfile(self.dir / "a.mp4", source)
+        project = self.dir / "timeline-hard-project.json"
+        project.write_text(json.dumps({"clips": [{"src": source.name, "in": 0, "out": 1}]}), encoding="utf-8")
+        dest = self.dir / "timeline-hard.edl"
+        if dest.exists():
+            dest.unlink()
+        os.link(source, dest)
+        kept = source.read_bytes()
+        refused = subprocess.run([sys.executable, str(SCRIPTS / "render.py"), str(project),
+                                  "--export-timeline", str(dest), "--overwrite", "--json"],
+                                 capture_output=True, text=True)
+        self.assertEqual(source.read_bytes(), kept)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertEqual(json.loads(refused.stdout)["error"]["reason"], "output_is_input")
+
+    def test_timeline_export_refuses_chapter_file_links_in_dry_run_and_real_run(self):
+        chapters = self.dir / "timeline-chapters.txt"
+        chapters.write_bytes(b"00:00 Intro\n")
+        project = self.dir / "timeline-chapters-project.json"
+        project.write_text(json.dumps({"clips": [{"src": "a.mp4", "in": 0, "out": 1}],
+                                       "chapters": chapters.name}), encoding="utf-8")
+        for kind in ("hard", "symbolic"):
+            with self.subTest(kind=kind):
+                dest = self.dir / f"timeline-chapters-{kind}.xml"
+                if dest.exists() or dest.is_symlink():
+                    dest.unlink()
+                try:
+                    os.link(chapters, dest) if kind == "hard" else dest.symlink_to(chapters)
+                except (OSError, NotImplementedError):
+                    if kind == "symbolic":
+                        self.skipTest("symlinks are unavailable")
+                    raise
+                kept = chapters.read_bytes()
+                runs = [subprocess.run([sys.executable, str(SCRIPTS / "render.py"), str(project),
+                                        "--export-timeline", str(dest), "--overwrite", "--json", *extra],
+                                       capture_output=True, text=True)
+                        for extra in (("--dry-run",), ())]
+                self.assertEqual(chapters.read_bytes(), kept)
+                self.assertEqual([run.returncode for run in runs], [1, 1], [run.stderr for run in runs])
+                self.assertEqual([json.loads(run.stdout)["error"]["reason"] for run in runs],
+                                 ["output_is_input", "output_is_input"])
+
+    def test_timeline_export_refuses_a_symlink_to_a_source_in_dry_run_and_real_run(self):
+        source = self.dir / "timeline-symlink-source.mp4"
+        shutil.copyfile(self.dir / "a.mp4", source)
+        project = self.dir / "timeline-symlink-project.json"
+        project.write_text(json.dumps({"clips": [{"src": source.name, "in": 0, "out": 1}]}), encoding="utf-8")
+        dest = self.dir / "timeline-symlink.otio"
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
+        try:
+            dest.symlink_to(source)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks are unavailable: {exc}")
+        kept = source.read_bytes()
+        runs = [subprocess.run([sys.executable, str(SCRIPTS / "render.py"), str(project),
+                                "--export-timeline", str(dest), "--overwrite", "--json", *extra],
+                               capture_output=True, text=True)
+                for extra in (("--dry-run",), ())]
+        self.assertEqual(source.read_bytes(), kept)
+        self.assertEqual([run.returncode for run in runs], [1, 1], [run.stderr for run in runs])
+        self.assertEqual([json.loads(run.stdout)["error"]["reason"] for run in runs],
+                         ["output_is_input", "output_is_input"])
+
+    def test_symlink_guard_test_skips_when_link_creation_is_unavailable(self):
+        with unittest.mock.patch.object(Path, "symlink_to", side_effect=OSError("symlink privilege unavailable")):
+            with self.assertRaises(unittest.SkipTest):
+                self.test_timeline_export_refuses_a_symlink_to_a_source_in_dry_run_and_real_run()
+
+    def test_timeline_export_overwrites_an_unrelated_existing_file_in_every_format(self):
+        for suffix in ("edl", "fcpxml", "xml", "otio"):
+            with self.subTest(suffix=suffix):
+                dest = self.dir / f"timeline-unrelated.{suffix}"
+                dest.write_text("unrelated old export", encoding="utf-8")
+                doc = json.loads(script("render.py", self.project, "--export-timeline", dest,
+                                        "--overwrite", "--json").stdout)
+                self.assertEqual(doc["status"], "completed")
+                self.assertNotEqual(dest.read_text(encoding="utf-8"), "unrelated old export")
+
     def test_every_format_reports_the_same_cut_and_what_it_left_out(self):
-        for name in ("e.edl", "e.fcpxml", "e.otio"):
+        for name in ("e.edl", "e.fcpxml", "e.xml", "e.otio"):
             with self.subTest(fmt=name):
                 out, doc = self._export(name)
                 self.assertEqual((doc["status"], doc["verified"]), ("completed", True))
@@ -3278,6 +3639,199 @@ class TimelineExportTests(unittest.TestCase):
         for asset in root.findall("./resources/asset"):
             self.assertTrue(asset.find("media-rep").get("src").startswith("file://"))
 
+    def test_xmeml_round_trip_matches_the_cut(self):
+        from fractions import Fraction
+        import xml.etree.ElementTree as ET
+        out, _ = self._export("e2.xml")
+        root = ET.parse(out).getroot()
+        self.assertEqual(root.get("version"), "5")
+        seq = root.find("./sequence")
+        self.assertEqual((seq.findtext("duration"), seq.findtext("timecode/string")), ("225", "00:00:00:00"))
+        clips = seq.findall("./media/video/track/clipitem")
+        values = [tuple(int(c.findtext(k)) for k in ("start", "end", "in", "out")) for c in clips]
+        self.assertEqual(values, [(0, 113, 30, 143), (113, 225, 56, 168)])
+        self.assertEqual([int(c.findtext("duration")) for c in clips], [240, 192])
+        self.assertTrue(all(int(c.findtext("out")) - int(c.findtext("in")) ==
+                            int(c.findtext("end")) - int(c.findtext("start")) for c in clips))
+        transition = seq.find("./media/video/track/transitionitem")
+        self.assertEqual((int(transition.findtext("start")), int(transition.findtext("end"))), (105, 120))
+        self.assertEqual(transition.findtext("effect/name"), "Cross Dissolve")
+        audio_clips = seq.findall("./media/audio/track[1]/clipitem")
+        self.assertEqual([tuple(int(c.findtext(k)) for k in ("start", "end", "in", "out")) for c in audio_clips],
+                         [(0, 113, 30, 143), (113, 225, 56, 168)])
+        self.assertEqual([int(c.findtext("duration")) for c in audio_clips], [240, 192])
+        self.assertEqual([tuple(int(c.findtext(k)) for k in ("in", "out")) for c in audio_clips],
+                         [tuple(int(c.findtext(k)) for k in ("in", "out")) for c in clips])
+        audio_transition = seq.find("./media/audio/track[1]/transitionitem")
+        self.assertEqual((audio_transition.findtext("start"), audio_transition.findtext("end")), ("105", "120"))
+        self.assertEqual((audio_transition.findtext("effect/name"), audio_transition.findtext("effect/effectid"),
+                          audio_transition.findtext("effect/mediatype")),
+                         ("Cross Fade (+3dB)", "KGAudioTransCrossFade3dB", "audio"))
+        self.assertEqual(seq.findtext("./media/audio/track[2]/clipitem/end"), "225")
+        self.assertEqual([int(m.findtext("in")) for m in seq.findall("marker")], [0, 105])
+        files = root.findall(".//file")
+        full = [f for f in files if f.find("pathurl") is not None]
+        self.assertEqual(len(full), 3)
+        self.assertTrue(all(f.findtext("pathurl").startswith("file://localhost/") for f in full))
+        self.assertEqual({f.findtext("name"): int(f.findtext("duration")) for f in full},
+                         {"a.mp4": 240, "b.mp4": 240, "bed.m4a": 900})
+        for fid in {f.get("id") for f in files}:
+            self.assertEqual(sum(f.get("id") == fid and f.find("pathurl") is not None for f in files), 1)
+        params = {p.findtext("parameterid"): p.findtext("value")
+                  for p in clips[1].findall("filter/effect/parameter")}
+        self.assertEqual(params, {"variablespeed": "0", "speed": "125", "reverse": "FALSE",
+                                  "frameblending": "FALSE"})
+        audio_params = {p.findtext("parameterid"): p.findtext("value")
+                        for p in audio_clips[1].findall("filter/effect/parameter")}
+        self.assertEqual(audio_params, params)
+        self.assertEqual(audio_clips[1].findtext("filter/effect/mediatype"), "audio")
+        for clip in seq.findall("./media/audio/track/clipitem"):
+            self.assertEqual((clip.findtext("sourcetrack/mediatype"), clip.findtext("sourcetrack/trackindex")),
+                             ("audio", "1"))
+        self.assertEqual(len(clips[0].findall("link")), 2, "the V1 and A1 clipitems are linked")
+
+        fcpxml, _ = self._export("e2.fcpxml")
+        fcspine = list(ET.parse(fcpxml).getroot().find("./library/event/project/sequence/spine"))
+        frames = lambda value: int(Fraction(value[:-1]) * 30)  # noqa: E731
+        fclips = [e for e in fcspine if e.tag == "asset-clip"]
+        fcuts = [frames(fclips[0].get("offset"))]
+        fcuts += [frames(c.get("offset")) for c in fclips[1:]]
+        fcuts += [frames(fclips[-1].get("offset")) + frames(fclips[-1].get("duration"))]
+        xcuts = [0]
+        xcuts += [int(c.findtext("start")) for c in clips[1:]]
+        xcuts += [int(clips[-1].findtext("end"))]
+        ftransition = next(e for e in fcspine if e.tag == "transition")
+        fspan = (frames(ftransition.get("offset")), frames(ftransition.get("offset")) + frames(ftransition.get("duration")))
+        self.assertEqual(xcuts, fcuts, "XMEML and FCPXML must put their cuts at the same frames")
+        self.assertEqual((int(transition.findtext("start")), int(transition.findtext("end"))), fspan,
+                         "XMEML and FCPXML must span the same dissolve frames")
+
+    def test_xmeml_audio_only_clip_has_no_video_clip_or_link(self):
+        import xml.etree.ElementTree as ET
+        project = self.dir / "audio-only.json"
+        project.write_text(json.dumps({"output": "audio-only-out.mp4", "frame": {"fps": 30},
+                                       "clips": [{"src": "a.mp4", "in": 0, "out": 2},
+                                                 {"src": "voice.m4a", "in": 0, "out": 2}],
+                                       "transition": {"type": "fade", "duration": 0.5}}), encoding="utf-8")
+        out = self.dir / "audio-only.xml"
+        if out.exists():
+            out.unlink()
+        result = json.loads(script("render.py", project, "--export-timeline", out, "--json").stdout)
+        root = ET.parse(out).getroot()
+        self.assertEqual(len(root.findall("./sequence/media/video/track/clipitem")), 1)
+        self.assertEqual(len(root.findall("./sequence/media/audio/track[1]/clipitem")), 2)
+        self.assertEqual(len(root.findall("./sequence/media/video/track/transitionitem")), 0)
+        self.assertEqual(len(root.findall("./sequence/media/audio/track[1]/transitionitem")), 1)
+        audio_only = root.findall("./sequence/media/audio/track[1]/clipitem")[1]
+        self.assertEqual(audio_only.findall("link"), [])
+        self.assertIn("no dissolve is written between clips[0] (a.mp4) and clips[1] (voice.m4a, no picture); "
+                      "the picture handles it would use are left out", result["timeline"]["notes"])
+        tl_mod = self._tl()
+        probes = self._probes(**{"with-sound.mp4": 2, "no-picture.mp4": 2})
+        probes["/m/no-picture.mp4"].pop("video")
+        probes["/m/no-picture.mp4"].pop("audio")
+        tl = tl_mod.build({"clips": [{"src": "with-sound.mp4"}, {"src": "no-picture.mp4"}],
+                           "transition": {"type": "fade", "duration": 0.5}}, probes, lambda p: f"/m/{p}")
+        tl_mod.to_xmeml(tl)
+        self.assertFalse(any(note.startswith("the sound of clips") for note in tl["notes"]), tl["notes"])
+
+    def test_xmeml_notes_a_dissolve_with_sound_on_only_one_side(self):
+        import xml.etree.ElementTree as ET
+        tl_mod = self._tl()
+        probes = self._probes(**{"with-sound.mp4": 2, "silent.mp4": 2})
+        probes["/m/silent.mp4"].pop("audio")
+        tl = tl_mod.build({"clips": [{"src": "with-sound.mp4"}, {"src": "silent.mp4"}],
+                           "transition": {"type": "fade", "duration": 0.5}}, probes, lambda p: f"/m/{p}")
+        root = ET.fromstring(tl_mod.to_xmeml(tl))
+        self.assertEqual(root.findall("./sequence/media/audio/track[1]/transitionitem"), [])
+        self.assertIn("the sound of clips[0] (with-sound.mp4) is cut, not faded, at its dissolve with clips[1] "
+                      "(silent.mp4), which has no sound", tl["notes"])
+
+    def test_readme_names_the_one_sided_audio_dissolve_exception(self):
+        row = next(line for line in (ROOT / "README.md").read_text(encoding="utf-8").splitlines()
+                   if line.startswith("| `render.py` |"))
+        self.assertIn("when only one side of a picture dissolve has sound, that sound is cut rather than crossfaded", row)
+        self.assertIn("timeline `notes` says so", row)
+        self.assertIn("in `.xml`, when only one side", row)
+
+    def test_japanese_readme_names_the_one_sided_audio_dissolve_exception(self):
+        row = next(line for line in (ROOT / "README.ja.md").read_text(encoding="utf-8").splitlines()
+                   if line.startswith("| `render.py` |"))
+        self.assertIn("映像ディゾルブの片側だけに音声がある場合、その音声はクロスフェードされずカットされ", row)
+        self.assertIn("タイムラインの `notes` がそれを報告します", row)
+        self.assertIn("`.xml` では、映像ディゾルブの片側だけ", row)
+
+    def test_long_docs_limit_the_one_sided_audio_dissolve_exception_to_xmeml(self):
+        contract = (ROOT / "docs" / "contract.md").read_text(encoding="utf-8")
+        scripts = (ROOT / "references" / "scripts.md").read_text(encoding="utf-8")
+        self.assertIn("XMEML carries", contract)
+        self.assertIn("its `notes` says when sound on only one side", contract)
+        self.assertIn("in XMEML, when only one has", scripts)
+
+    def test_xmeml_refuses_a_rate_its_integer_timebase_cannot_state(self):
+        project = self.dir / "rate-12-5.json"
+        project.write_text(json.dumps({"output": "rate-12-5-out.mp4", "frame": {"fps": 12.5},
+                                       "clips": [{"src": "a.mp4", "in": 0, "out": 2}]}), encoding="utf-8")
+        out = self.dir / "rate-12-5.xml"
+        if out.exists():
+            out.unlink()
+        proc = script("render.py", project, "--export-timeline", out, "--json", expect_fail=True)
+        err = json.loads(proc.stdout)["error"]
+        self.assertEqual(err["kind"], "input")
+        self.assertIn("XMEML cannot state the sequence rate 12.5 (from frame.fps; set frame.fps, for example 30 or "
+                      "29.97, or export .fcpxml or .otio)", err["message"])
+        tl_mod = self._tl()
+        probes = self._probes(**{"a.mp4": 2})
+        probes["/m/a.mp4"]["video"]["fps"] = 30.02
+        tl = tl_mod.build({"clips": [{"src": "a.mp4"}]}, probes, lambda p: f"/m/{p}")
+        with self.assertRaisesRegex(tl_mod.TimelineError, r"sequence rate 30\.02 \(from the first clip a\.mp4; set frame\.fps"):
+            tl_mod.to_xmeml(tl)
+        fcpxml = self.dir / "rate-12-5.fcpxml"
+        if fcpxml.exists():
+            fcpxml.unlink()
+        self.assertEqual(json.loads(script("render.py", project, "--export-timeline", fcpxml, "--json").stdout)["status"],
+                         "completed")
+
+    def test_xmeml_rate_refusal_names_the_fit_fps_override(self):
+        project = self.dir / "rate-fit-12-5.json"
+        project.write_text(json.dumps({"output": "rate-fit-12-5-out.mp4", "frame": {"fps": 30},
+                                       "fit": {"fps": 12.5}, "clips": [{"src": "a.mp4", "in": 0, "out": 2}]}),
+                           encoding="utf-8")
+        out = self.dir / "rate-fit-12-5.xml"
+        if out.exists():
+            out.unlink()
+        proc = script("render.py", project, "--export-timeline", out, "--json", expect_fail=True)
+        message = json.loads(proc.stdout)["error"]["message"]
+        self.assertIn("sequence rate 12.5 (from fit.fps; set fit.fps", message)
+
+    def test_xmeml_source_rate_and_timecode_are_the_sources_own(self):
+        import xml.etree.ElementTree as ET
+        project = self.dir / "tc25.json"
+        project.write_text(json.dumps({"output": "tc25-out.mp4", "frame": {"fps": 30},
+                                       "clips": [{"src": "tc25.mov", "in": 1, "out": 2}]}), encoding="utf-8")
+        out = self.dir / "tc25.xml"
+        if out.exists():
+            out.unlink()
+        doc = json.loads(script("render.py", project, "--export-timeline", out, "--json").stdout)
+        root = ET.parse(out).getroot()
+        file = root.find(".//file[pathurl]")
+        self.assertEqual((file.findtext("rate/timebase"), file.findtext("rate/ntsc")), ("25", "FALSE"))
+        self.assertEqual((file.findtext("timecode/string"), file.findtext("timecode/frame")), ("01:00:00:00", "90000"))
+        clip = root.find("./sequence/media/video/track/clipitem")
+        self.assertEqual(tuple(int(clip.findtext(k)) for k in ("in", "out")), (30, 60))
+        self.assertEqual((doc["timeline"]["rate"], doc["timeline"]["frames"]), ("30", 30))
+
+        tl_mod = self._tl()
+        probes = self._probes(**{"jitter.mov": 2})
+        probes["/m/jitter.mov"]["video"]["fps"] = 29.958
+        probes["/m/jitter.mov"]["timecode"] = {"value": "01:00:00;00", "drop_frame": True}
+        tl = tl_mod.build({"frame": {"fps": 30}, "clips": [{"src": "jitter.mov"}]}, probes,
+                          lambda p: f"/m/{p}")
+        file = ET.fromstring(tl_mod.to_xmeml(tl)).find(".//file[pathurl]")
+        self.assertEqual((file.findtext("rate/timebase"), file.findtext("rate/ntsc")), ("30", "TRUE"))
+        self.assertEqual((file.findtext("timecode/string"), file.findtext("timecode/frame"),
+                          file.findtext("timecode/displayformat")), ("01:00:00;00", "107892", "DF"))
+
     def test_existing_file_dry_run_and_unknown_format(self):
         out, _ = self._export("guard.edl")
         before = out.read_bytes()
@@ -3291,7 +3845,10 @@ class TimelineExportTests(unittest.TestCase):
         self.assertEqual((doc["dry_run"], doc["verified"]), (True, False))
         self.assertFalse(dry.exists(), "a dry run writes nothing")
         proc = sh(sys.executable, SCRIPTS / "render.py", self.project, "--export-timeline", self.dir / "x.aaf", "--json", expect_fail=True)
-        self.assertEqual(json.loads(proc.stdout)["error"]["kind"], "input")
+        err = json.loads(proc.stdout)["error"]
+        self.assertEqual(err["kind"], "input")
+        for ext in (".fcpxml", ".xml", ".edl", ".otio"):
+            self.assertIn(ext, err["hint"])
 
     def _sequence(self, project, name):
         """Export `project` as FCPXML: the result document, the sequence's width x height, the root."""
@@ -4356,7 +4913,7 @@ class Issue429DecidedTests(unittest.TestCase):
                 before = (batch.side_inputs_key(literal), batch.item_side_inputs_key(literal, src),
                           batch.item_side_inputs_key(per_item, src))
                 time.sleep(0.01)
-                (folder / asset).write_bytes(os.urandom(8))
+                (folder / asset).write_bytes(f"changed {asset}".encode())  # not b"1", and the same every run
                 after = (batch.side_inputs_key(literal), batch.item_side_inputs_key(literal, src),
                          batch.item_side_inputs_key(per_item, src))
                 self.assertNotEqual(before[0], after[0], "the literal brand's asset")

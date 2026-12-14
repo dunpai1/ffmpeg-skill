@@ -10,6 +10,7 @@ published document with Jekyll front matter added and its relative links rewritt
 - An image or other asset the pages reference is copied next to the page that uses it.
 - A relative link whose target does not exist is an error: the build fails rather than
   publish a dead link.
+- docs/benchmark.md is generated from benchmarks/results/ (benchmarks/page.py) as it is built.
 - site/ is copied to the site root as it is (no front matter, so Jekyll does not touch it).
   Its relative src/href must point at a published page, a file in site/, or a repo file
   (a GIF under docs/demos, say), which is copied; anything else is a dead link too.
@@ -32,6 +33,8 @@ REPO_URL = "https://github.com/kajisho5/ffmpeg-skill"
 PAGES = {
     "README.md": ("readme.md", "README"),
     "README.ja.md": ("readme.ja.md", "README（日本語）"),
+    "references/architecture.md": ("references/architecture.md", "How it works"),
+    "references/architecture.ja.md": ("references/architecture.ja.md", "しくみ"),
     "docs/use-cases/README.md": ("docs/use-cases/index.md", "Use cases"),
     "docs/use-cases/vertical-short.md": ("docs/use-cases/vertical-short.md", "A vertical short with captions"),
     "docs/use-cases/audiogram.md": ("docs/use-cases/audiogram.md", "A podcast episode as an audiogram"),
@@ -42,12 +45,15 @@ PAGES = {
     "docs/demos.md": ("docs/demos.md", "Demo gallery"),
     "docs/contract.md": ("docs/contract.md", "Contract"),
     "docs/design-decisions.md": ("docs/design-decisions.md", "Design decisions"),
+    # the directory's README, followed on the site by every file in it (design_decisions_index.page)
+    "docs/design-decisions.d/README.md": ("docs/design-decisions.d/index.md", "Design decisions, one file each"),
     "docs/roadmap.md": ("docs/roadmap.md", "Roadmap"),
+    "docs/benchmark.md": ("docs/benchmark.md", "Benchmark"),
     "CHANGELOG.md": ("CHANGELOG.md", "Changelog"),
 }
 
 # a page written in another language than English says so to the layout (<html lang>)
-LANG = {"README.ja.md": "ja"}
+LANG = {"README.ja.md": "ja", "references/architecture.ja.md": "ja"}
 
 # ](target) in Markdown, and src= / href= / srcset= in the inline HTML the README uses.
 MD_LINK = re.compile(r"""(\]\()([^)\s]+)((?:\s+(?:"[^"]*"|'[^']*'))?\))""")  # also [t](url "title")
@@ -76,6 +82,8 @@ def _rewrite(target: str, page_repo: str, assets: set) -> str:
     if not resolved.exists():
         raise DeadLink(f"{page_repo}: {target} does not exist ({rel})")
     anchor = f"#{frag}" if frag else ""
+    if resolved.is_dir() and f"{rel}/README.md" in PAGES:
+        rel = f"{rel}/README.md"  # a published folder's page, not its listing on github.com
     page_dir = Path(PAGES[page_repo][0]).parent
     if rel in PAGES:
         site = Path(PAGES[rel][0]).with_suffix(".html")
@@ -114,8 +122,27 @@ def _rewrite_prose(text: str, page_repo: str, assets: set) -> str:
     return "".join(c if i % 2 else HTML_ATTR.sub(attr, MD_LINK.sub(md, c)) for i, c in enumerate(chunks))
 
 
+def _source(page_repo: str) -> str:
+    """A page's Markdown. docs/benchmark.md is made here from benchmarks/results/*.json
+    (benchmarks/page.py), so the site shows every committed results file even before the copy in
+    docs/ is regenerated; tests/test_benchmarks.py keeps that copy equal to it."""
+    if page_repo != "docs/benchmark.md":
+        return (ROOT / page_repo).read_text(encoding="utf-8")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("benchmark_page", ROOT / "benchmarks" / "page.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.render()
+
+
 def render(page_repo: str, assets: set) -> str:
-    text = (ROOT / page_repo).read_text(encoding="utf-8")
+    text = _source(page_repo)
+    if page_repo == "docs/design-decisions.d/README.md":
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("design_decisions_index", Path(__file__).with_name("design_decisions_index.py"))
+        index = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(index)
+        text += "\n" + index.page(index.entries(ROOT / "docs" / "design-decisions.d"))
     # fenced code blocks are shown as written: a `](x)` inside one is code, not a link
     chunks = re.split(r"(^```.*?^```[^\n]*$)", text, flags=re.M | re.S)
     text = "".join(c if i % 2 else _rewrite_prose(c, page_repo, assets) for i, c in enumerate(chunks))

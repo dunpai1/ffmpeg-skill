@@ -20,7 +20,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fixtures import MediaFixtures, OUT, SCRIPTS, _is_faststart, exif_rotated_jpeg, frame_rgb, sar_clip, script, sh, tiny_clip  # noqa: E402
+from _fixtures import aac_track_samples, MediaFixtures, OUT, SCRIPTS, _is_faststart, exif_rotated_jpeg, frame_rgb, sar_clip, script, sh, tiny_clip  # noqa: E402
 from _fixtures import av_offsets_ms, flash_times, make_flash_beep, make_vfr_flash_beep, make_tones_take, stream_spans  # noqa: E402
 from _fixtures import frame_lumas, frame_numbers, numbered_clip, pcm_of, plain_clip, stretches  # noqa: E402
 from _common import probe  # noqa: E402
@@ -861,7 +861,7 @@ class EditingTests(MediaFixtures):
         for mode in ("blur", "pixelate"):
             with self.subTest(mode=mode):
                 red = OUT / f"odd_offset_redact_{mode}.mp4"
-                script("redact.py", line, "--mode", mode, "--block-size", "2", "--x", "1", "--y", "1", "--width", "4",
+                script("redact.py", line, "--mode", mode, *(["--block-size", "2"] if mode == "pixelate" else []), "--x", "1", "--y", "1", "--width", "4",
                        "--height", "30", "--quality", "0", "-o", red)
                 col4 = luma(red, "crop=1:30:4:1:exact=1")
                 if mode == "blur":
@@ -1131,6 +1131,12 @@ class EditingTests(MediaFixtures):
                               "-f", "framemd5", "-"], stdout=subprocess.PIPE, text=True, check=True).stdout
         return [line.split(",")[-1].strip() for line in raw.splitlines() if line and not line.startswith("#")]
 
+    @staticmethod
+    def _audio_md5s(path):
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0",
+                              "-f", "framemd5", "-"], stdout=subprocess.PIPE, text=True, check=True).stdout
+        return [line.split(",")[-1].strip() for line in raw.splitlines() if line and not line.startswith("#")]
+
     def _source_indices(self, src, out):
         """The output's frames as source frame indices (framemd5); fails on a frame that is no source frame."""
         index = {md5: i for i, md5 in enumerate(self._frame_md5s(src))}
@@ -1232,14 +1238,7 @@ class EditingTests(MediaFixtures):
                "-af", f"atrim=end_sample={samples}", *x264, "-c:a", "pcm_s16le", path)
             return path
 
-        def track_samples(path):
-            packets = json.loads(sh("ffprobe", "-v", "error", "-ignore_editlist", "1", "-select_streams", "a:0", "-show_entries",
-                                    "packet=duration:packet_side_data=discard_padding", "-of", "json", path).stdout)["packets"]
-            # the end of the track is a short last packet (6.1), a short one that also states the
-            # samples dropped from its frame (9.0), or a full one that states them (9.1, #659): a
-            # packet holds the smaller of its duration and its 1024-sample frame less the drop
-            return sum(min(int(p["duration"]), 1024 - sum(int(s.get("discard_padding", 0)) for s in p.get("side_data_list", [])))
-                       for p in packets) - 1024
+        track_samples = aac_track_samples
 
         def frames(path):
             return int(sh("ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
@@ -1313,8 +1312,9 @@ class EditingTests(MediaFixtures):
         def first_sound(doc, name):
             cmd = shlex.split(doc["commands"][-1])
             at = cmd.index("aac")
-            self.assertEqual((cmd[at - 1], cmd[at + 1]), ("-c:a", "-b:a"))
-            cmd[at:at + 3], cmd[-1] = ["pcm_s16le"], str(OUT / name)
+            end = at + 3 if cmd[at + 1:at + 2] == ["-aac_coder"] else at + 1  # named on 9.1 and later (#659)
+            self.assertEqual((cmd[at - 1], cmd[end]), ("-c:a", "-b:a"))
+            cmd[at:end + 2], cmd[-1] = ["pcm_s16le"], str(OUT / name)
             sh(*cmd)
             raw = subprocess.run(["ffmpeg", "-v", "error", "-i", cmd[-1], "-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
@@ -2308,7 +2308,10 @@ class EditingTests(MediaFixtures):
         none = json.loads(script("silence.py", tone, "--list", "--json").stdout)
         self.assertEqual(none["silences"], [])
         self.assertIn("--threshold", none["hint"])
-        self.assertIn("mean level", none["hint"])
+        # the level of the quietest stretch, not the track's mean (#684: the mean of a talk is its speech);
+        # a tone with no pause has a quietest stretch too, so the hint says what it is if that is speech
+        self.assertIn("the quietest 0.6s peaks at", none["hint"])
+        self.assertIn("if that is speech, there are no pauses to cut", none["hint"])
         # three 2 s gaps; --margin keeps 0.2 s of each on both sides (0.15 s before 2.22, when this
         # was 5.25 s removed and 6.75 s kept)
         self.assertClose(data["removed_seconds"], 4.9, 0.3)
@@ -2424,7 +2427,7 @@ class EditingTests(MediaFixtures):
             self.assertEqual((err["kind"], err["reason"]), ("input", "join_copy_mismatch"), err)
             self.assertIn(what, err["message"])
             self.assertFalse(bad.exists())
-        proc = script("join.py", *clips[:2], "--copy", "-o", OUT / "copy_fade.mp4", "--json", expect_fail=True)
+        proc = script("join.py", *clips[:2], "--copy", "--transition", "fade", "-o", OUT / "copy_fade.mp4", "--json", expect_fail=True)
         self.assertIn("--transition none", json.loads(proc.stdout)["error"]["message"])
         proc = script("join.py", *clips[:2], "--copy", "--transition", "none", "--channels", "1", "-o", OUT / "copy_mono.mp4",
                       "--json", expect_fail=True)
@@ -2665,6 +2668,50 @@ class EditingTests(MediaFixtures):
             self.assertClose(self._tone_onset(out, f), start, 0.1, f"the {f} Hz clip's sound starts with its picture")
         self.assertClose(probe(str(out))["video"]["duration"], 14.0, 0.05)
 
+    def test_join_default_is_end_to_end_and_a_crossfade_is_asked_for(self):
+        """#681: "join these" is the clips' summed length. join.py's default was a 0.5 s crossfade,
+        so a 2 s and a 3 s clip came out 4.5 s long, blended across the cut. The default is now
+        --transition none; --transition fade still overlaps. A --duration with --transition none
+        named is ignored again since #812: 0 agrees with none, and a non-zero value is named in
+        the result's notes. With no --transition at all it stays refused (#681): that caller
+        meant a crossfade, and the join must not come back end to end with verified: true."""
+        d = OUT / "join_default"
+        d.mkdir(exist_ok=True)
+        a = self._av_clip(d / "a.mp4", 2, 2, 700)
+        b = self._av_clip(d / "b.mp4", 3, 3, 1900)
+        plain = json.loads(script("join.py", a, b, "--preset", "ultrafast", "--json", "-o", d / "plain.mp4").stdout)
+        self.assertEqual((plain["transition"], plain["transition_frames"]), ("none", 0))
+        self.assertEqual(plain["expected_duration"], 5.0)
+        self.assertTrue(plain["verified"], plain["verification"])
+        self.assertClose(probe(str(d / "plain.mp4"))["video"]["duration"], 5.0, 0.05)
+        self.assertClose(self._tone_onset(d / "plain.mp4", 1900), 2.0, 0.1)
+        fade = json.loads(script("join.py", a, b, "--transition", "fade", "--preset", "ultrafast", "--json", "-o", d / "fade.mp4").stdout)
+        self.assertEqual((fade["transition"], fade["transition_frames"], fade["expected_duration"]), ("fade", 15, 4.5))
+        self.assertClose(probe(str(d / "fade.mp4"))["video"]["duration"], 4.5, 0.05)
+        # #812: a --duration with --transition none named completes as the plain join, as
+        # through 4.25.0; with no --transition at all it is refused, as #681 decided
+        for dur in ("0", "1"):
+            r = script("join.py", a, b, "--duration", dur, "--preset", "ultrafast",
+                       "--json", "-o", d / f"refused{dur}.mp4", expect_fail=True)
+            self.assertNotEqual(r.returncode, 0, "a --duration with no --transition is refused, not ignored")
+            self.assertEqual(json.loads(r.stdout)["error"]["kind"], "input")
+        for i, dur in enumerate(("0", "1")):
+            extra = ["--transition", "none"]
+            doc = json.loads(script("join.py", a, b, *extra, "--duration", dur, "--preset", "ultrafast",
+                                    "--json", "-o", d / f"ignored{i}.mp4").stdout)
+            self.assertEqual((doc["transition"], doc["expected_duration"]), ("none", 5.0), doc)
+            self.assertTrue(doc["verified"], doc["verification"])
+            self.assertEqual(self._frame_md5s(d / f"ignored{i}.mp4"), self._frame_md5s(d / "plain.mp4"),
+                             "an ignored --duration must not change the joined frames")
+            self.assertEqual(self._audio_md5s(d / f"ignored{i}.mp4"), self._audio_md5s(d / "plain.mp4"),
+                             "an ignored --duration must not change the joined sound")
+        noted = json.loads(script("join.py", a, b, "--transition", "none", "--duration", "1", "--preset", "ultrafast",
+                                  "--json", "-o", d / "ignored_noted.mp4").stdout)
+        self.assertTrue(any("--duration 1" in n for n in noted.get("notes", [])), noted.get("notes"))
+        silent = json.loads(script("join.py", a, b, "--transition", "none", "--duration", "0", "--preset", "ultrafast",
+                                   "--json", "-o", d / "ignored_zero.mp4").stdout)
+        self.assertFalse(any("--duration" in n for n in silent.get("notes", [])), silent.get("notes"))
+
     def test_join_transition_keeps_a_picture_shorter_than_its_sound(self):
         """Audio past the picture: the clip lasts as long as its sound (the last frame held), so
         the next clip's picture is neither lost nor started early, and `verified` measures the
@@ -2674,7 +2721,7 @@ class EditingTests(MediaFixtures):
         a = self._av_clip(d / "a.mp4", 2, 3, 700)
         b = self._av_clip(d / "b.mp4", 2, 2, 1900)
         out = d / "long.mp4"
-        doc = json.loads(script("join.py", a, b, "--duration", "0.5", "--preset", "ultrafast", "--json", "-o", out).stdout)
+        doc = json.loads(script("join.py", a, b, "--transition", "fade", "--duration", "0.5", "--preset", "ultrafast", "--json", "-o", out).stdout)
         self.assertEqual(doc["expected_duration"], 4.5)
         self.assertTrue(doc["verified"], doc["verification"])
         self.assertClose(probe(str(out))["video"]["duration"], 4.5, 0.05)
@@ -2806,7 +2853,7 @@ class EditingTests(MediaFixtures):
         both together, a value as long as the clip it takes from, and on audio alone (#675)."""
         red, blue = self._cut_pair(OUT / "join_cut_refusals")
         base = ("join.py", red, blue, "--dry-run", "--json")
-        for flags, reason in ((("--audio-lead", "0.5"), "audio_cut_transition"),
+        for flags, reason in ((("--audio-lead", "0.5", "--transition", "fade"), "audio_cut_transition"),
                               (("--audio-lag", "0.5", "--transition", "dissolve"), "audio_cut_transition"),
                               (("--audio-lead", "0.5", "--transition", "none", "--copy"), "audio_cut_copy"),
                               (("--audio-lead", "0.5", "--audio-lag", "0.5", "--transition", "none"), "audio_cut_both_flags"),
@@ -3569,7 +3616,7 @@ class EditingTests(MediaFixtures):
         self.assertNotIn("not_yet.mp4", err["message"])
         # nothing written yet at all: the extensions decide, and .wav plans an audio join
         (d / "later.txt").write_text("gen_01.wav\ngen_02.wav\n", encoding="utf-8")
-        doc = json.loads(script("join.py", "--list", d / "later.txt", "--dry-run", "--json", "-o", d / "later.wav").stdout)
+        doc = json.loads(script("join.py", "--list", d / "later.txt", "--transition", "fade", "--dry-run", "--json", "-o", d / "later.wav").stdout)
         self.assertEqual((doc["mode"], len(doc["pending"]), doc["expected_duration"]), ("audio", 2, None))
         self.assertFalse(any("libx264" in c for c in doc["commands"]), doc["commands"])
         self.assertIn("acrossfade", doc["commands"][0])
@@ -3590,14 +3637,14 @@ class EditingTests(MediaFixtures):
         # and xfade offsets built on it are named as placeholders, and the audio layout comes
         # from the clips that exist (the stub's 0 channels made a mono join stereo)
         (d / "cam_later.mp4").unlink(missing_ok=True)
-        proc = script("join.py", d / "cam_later.mp4", self.src, self.src, "--dry-run", "--json", "-o", d / "cams.mp4")
+        proc = script("join.py", d / "cam_later.mp4", self.src, self.src, "--transition", "fade", "--dry-run", "--json", "-o", d / "cams.mp4")
         doc = json.loads(proc.stdout)
         self.assertEqual((doc["status"], doc["mode"]), ("completed", "video"))
         self.assertTrue(any("first input is pending" in n and "placeholders" in n for n in doc["notes"]), doc["notes"])
         self.assertTrue(any("xfade offsets" in n for n in doc["notes"]), doc["notes"])
         self.assertIn("channel_layouts=mono", doc["commands"][0])
         self.assertNotIn("channel counts differ", proc.stderr)
-        doc = json.loads(script("join.py", self.src, self.src, d / "cam_later.mp4", "--dry-run", "--json", "-o", d / "cams.mp4").stdout)
+        doc = json.loads(script("join.py", self.src, self.src, d / "cam_later.mp4", "--transition", "fade", "--dry-run", "--json", "-o", d / "cams.mp4").stdout)
         self.assertFalse(any("placeholders" in n or "xfade offsets" in n for n in doc["notes"]),
                          "a pending LAST clip changes neither the frame nor an offset")
         # the real run is unchanged: the missing line is skipped (or refused), never pending
@@ -3615,7 +3662,7 @@ class EditingTests(MediaFixtures):
         mic_dur = probe(str(self.mic))["duration"]
         # crossfade -> flac: rate of the first clip, widest layout
         out = OUT / "j_audio.flac"
-        data = json.loads(script("join.py", self.mic, st, mp3, "-o", out, "--json").stdout)
+        data = json.loads(script("join.py", self.mic, st, mp3, "--transition", "fade", "-o", out, "--json").stdout)
         self.assertEqual(data["mode"], "audio")
         self.assertEqual((data["sample_rate"], data["channels"]), (48000, 2))
         self.assertIsNone(data["probe"]["video"])
@@ -3636,7 +3683,7 @@ class EditingTests(MediaFixtures):
         self.assertEqual(json.loads(proc.stdout)["error"]["kind"], "input")
         # dry-run plans the audio join and writes nothing
         planned = OUT / "j_dry.wav"
-        data = json.loads(script("join.py", self.mic, mp3, "-o", planned, "--dry-run", "--json").stdout)
+        data = json.loads(script("join.py", self.mic, mp3, "--transition", "fade", "-o", planned, "--dry-run", "--json").stdout)
         self.assertTrue(data["dry_run"])
         self.assertIn("acrossfade", data["commands"][0])
         self.assertFalse(planned.exists())
@@ -5054,13 +5101,20 @@ class OneClockTests(MediaFixtures):
     def test_loop_keeps_a_late_sound_in_sync_on_every_repeat(self):
         """-stream_loop shortened every repeat of a clip whose sound starts late by a frame and slid
         the sound (346 of 360 frames, 1 then 68 ms); the concat list repeats the file's whole length,
-        and an in-sync AAC source is not moved by the list's priming either."""
+        and an in-sync AAC source is not moved by the list's priming either. FFmpeg 9.1's AAC
+        encoder keeps the last frame whole, so the late-sound fixture is 4.012 s there, not 4.000:
+        a repeat that is not a whole number of 30 fps frames puts each repeat's pictures on the
+        frame grid up to half a frame from their sound (-12 and +9 ms on 9.1), as an MPEG-PS's
+        repeats do below (#659)."""
         for name, kw in (("alate", {"audio_late": 0.3}), ("sync", {})):
+            src = self._fx(name, **kw)
             out = OUT / f"clock_loop_{name}.mp4"
-            script("loop.py", self._fx(name, **kw), "--times", "3", "--preset", "veryfast", "-o", out, "--overwrite")
+            script("loop.py", src, "--times", "3", "--preset", "veryfast", "-o", out, "--overwrite")
             offsets = av_offsets_ms(out)
             self.assertEqual(len(offsets), 12, offsets)
-            self.assertInSync(offsets, msg=f"loop {name}")
+            length = float(json.loads(sh("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", src).stdout)["format"]["duration"])
+            whole = abs(length * 30 - round(length * 30)) < 0.05
+            self.assertInSync(offsets, tol=5 if whole else 1000 / 30 / 2, msg=f"loop {name} ({length:.3f} s)")
             self.assertEqual(stream_spans(out)["video"][2], 360)
 
     def test_loop_of_an_mpeg_ps_whose_sound_starts_late_keeps_every_frame_787(self):
@@ -6374,7 +6428,7 @@ class FitZoomTests(unittest.TestCase):
                 (["--zoom", "in", "--zoom-start", "3", "--zoom-duration", "2"], "past the output's end"),
                 (["--zoom", "in", "--zoom-duration", "0"], "--zoom-duration"),
                 (["--zoom", "in", "--zoom-start", "-1"], "--zoom-start"),
-                (["--zoom-start", "1", "--aspect", "1:1"], "needs --zoom"),
+                (["--zoom-start", "1", "--aspect", "1:1"], "with --zoom"),
                 (["--zoom", "in"], "still picture")):
             src = still if what == "still picture" else self.src
             proc = script("fit.py", src, *args, "-o", self.dir / "r.mp4", "--json", expect_fail=True)
@@ -6485,6 +6539,334 @@ class WordTimedCutTests(unittest.TestCase):
         self.assertEqual(self.cut("0", "--margin-tail", "-1", fail=True)[0]["error"]["kind"], "input")
         self.assertEqual(self.cut("0", "--onset-search", "0", fail=True)[0]["error"]["kind"], "input")
         self.assertFalse((self.dir / "out.mp4").exists())
+
+
+class SceneFindTests(unittest.TestCase):
+    """#692: scenes.py --find gives the times a word or phrase is said, from the words file cut.py
+    --words reads, and the word indices --word-segments takes. Shares WordTimedCutTests' clip;
+    its own transcript: "sales" twice (once full-width, with a comma), a phrase, and a longer word."""
+
+    @classmethod
+    def setUpClass(cls):
+        WordTimedCutTests.setUpClass.__func__(cls)  # the same clip, not its tests
+        cls.said = cls.dir / "said.json"
+        cls.said.write_text(json.dumps({"segments": [{"words": [
+            {"word": " Our", "start": 0.6, "end": 0.9, "probability": 0.9}, {"word": " Sales,", "start": 1.0, "end": 1.5, "probability": 0.8},
+            {"word": " grew.", "start": 1.6, "end": 2.0, "probability": 0.95}, {"word": " ＳＡＬＥＳ", "start": 2.2, "end": 2.7, "probability": 0.7},
+            {"word": " thank", "start": 4.0, "end": 4.2, "probability": 0.6}, {"word": " you!", "start": 4.2, "end": 4.6, "probability": 0.99},
+            {"word": " salesman", "start": 5.0, "end": 5.5}]}]}, ensure_ascii=False), encoding="utf-8")
+
+    def find(self, text, *args, words=None, fail=False):
+        proc = script("scenes.py", self.src, "--find", text, "--words", words or self.said, *args, "--json", expect_fail=fail)
+        return json.loads(proc.stdout)
+
+    def test_a_word_said_twice_a_phrase_once_and_the_words_own_times(self):
+        doc = self.find("sales")
+        self.assertEqual(doc["status"], "completed")
+        self.assertNotIn("scenes", doc)  # nothing but the transcript is read
+        # case, the comma and the full-width letters are set aside; "salesman" is another word
+        self.assertEqual([(m["text"], m["start"], m["end"], m["confidence"], m["words"]) for m in doc["find"]["matches"]],
+                         [("Sales,", 1.0, 1.5, 0.8, [1, 1]), ("ＳＡＬＥＳ", 2.2, 2.7, 0.7, [3, 3])])
+        self.assertEqual(doc["find"]["count"], 2)
+        phrase = self.find("Thank you")["find"]["matches"]
+        self.assertEqual([(m["text"], m["start"], m["end"], m["confidence"], m["words"]) for m in phrase],
+                         [("thank you!", 4.0, 4.6, 0.6, [4, 5])])
+        self.assertIsNone(self.find("salesman")["find"]["matches"][0]["confidence"])  # the file gives it none
+        second = self.find("sales", "--nth", "2")["find"]
+        self.assertEqual((second["count"], [m["words"] for m in second["matches"]]), (2, [[3, 3]]))
+
+    def test_not_said_is_an_answer_and_no_timings_is_refused(self):
+        for text, args in (("pizza", ()), ("sales", ("--nth", "3")), ("sale", ())):
+            with self.subTest(text=text, args=args):
+                doc = self.find(text, *args)
+                self.assertEqual((doc["status"], doc["find"]["matches"]), ("completed", []))
+                self.assertTrue(any(n.startswith("--find") for n in doc["notes"]), doc.get("notes"))
+        untimed = self.dir / "untimed.json"
+        untimed.write_text(json.dumps({"segments": [{"text": "sales were up"}]}))
+        for args, words in ((("--highlights", "2"), None), (("--nth", "0"), None), ((), untimed)):
+            with self.subTest(args=args, words=words):
+                self.assertEqual(self.find("sales", *args, words=words, fail=True)["error"]["kind"], "input")
+        proc = script("scenes.py", self.src, "--find", "sales", "--json", expect_fail=True)
+        self.assertEqual(json.loads(proc.stdout)["error"]["kind"], "input")
+
+    def test_the_indices_cut_the_span_it_found(self):
+        for match in self.find("sales")["find"]["matches"] + self.find("thank you")["find"]["matches"]:
+            with self.subTest(match=match["text"]):
+                out = self.dir / "found.mp4"
+                proc = script("cut.py", self.src, "--words", self.said, "--word-segments", "{}-{}".format(*match["words"]),
+                              "--accurate", "-o", out, "--json", "--dry-run")
+                cut = json.loads(proc.stdout)["word_segments"][0]
+                self.assertEqual(cut["transcript"], [match["start"], match["end"]])
+                self.assertEqual(cut["text"], match["text"])
+
+
+class FitCropPathTests(unittest.TestCase):
+    """#803: fit.py --crop-path, a crop window that moves over the clip. The source is a 40x40 white
+    square on black moving along a known path (left 380 + 4n, top 380 + n at frame n), so where the
+    window was on each frame is read back from where the square lands in the output."""
+
+    SW, SH, FPS, FRAMES = 1920, 1080, 25, 100
+    WIN, OUT_SIZE = 800, 1080  # a 1:1 window of 800 px, written at 1080 (scale 1.35)
+
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("ffmpeg"):
+            if os.environ.get("CI"):
+                raise AssertionError("ffmpeg not on PATH -- in CI this is a broken install step")
+            raise unittest.SkipTest("ffmpeg not on PATH")
+        cls.dir = OUT / "fit_crop_path"
+        cls.dir.mkdir(parents=True, exist_ok=True)
+        srt = cls.dir / "subs.srt"
+        srt.write_text("1\n00:00:00,500 --> 00:00:02,000\nhello\n", encoding="utf-8")
+        cls.src = cls.dir / "square.mp4"
+        sh("ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"color=c=black:s={cls.SW}x{cls.SH}:r={cls.FPS}:d=4",
+           "-f", "lavfi", "-i", f"color=c=white:s=40x40:r={cls.FPS}:d=4", "-f", "lavfi", "-i", "sine=f=440:d=4", "-i", srt,
+           "-filter_complex", f"[0][1]overlay=x='380+4*round(t*{cls.FPS})':y='380+round(t*{cls.FPS})':eval=frame:format=yuv444,format=yuv420p[v]", "-map", "[v]", "-map", "2:a",
+           "-map", "3:s", "-c:v", "libx264", "-crf", "10", "-c:a", "aac", "-c:s", "mov_text", "-t", "4", cls.src)
+
+    @staticmethod
+    def square_boxes(path, w, h):
+        """(left, top, right, bottom) of the pixels above 128 on each frame of `path`, None where there are none."""
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-vf", "format=gray", "-f", "rawvideo", "-"],
+                             capture_output=True, check=True).stdout
+        keep = bytes(int(i >= 128) for i in range(256))
+        found = []
+        for i in range(len(raw) // (w * h)):
+            bits = raw[i * w * h:(i + 1) * w * h].translate(keep)
+            first, last = bits.find(1), bits.rfind(1)
+            if first < 0:
+                found.append(None)
+                continue
+            rows = range(first // w, last // w + 1)
+            found.append((min(m for m in (bits[y * w:(y + 1) * w].find(1) for y in rows) if m >= 0), first // w,
+                          max(bits[y * w:(y + 1) * w].rfind(1) for y in rows), last // w))
+        return found
+
+    def centres(self, path):
+        """The square's centre on each frame of the output, as pixel indices (a 1080 frame's middle is 539.5)."""
+        return [None if b is None else ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+                for b in self.square_boxes(path, self.OUT_SIZE, self.OUT_SIZE)]
+
+    def windows(self, path):
+        """The window's top-left on each frame, from where the square (known on each frame) landed in it."""
+        s = self.OUT_SIZE / self.WIN
+        return [None if c is None else (380 + 4 * n + 20 - (c[0] + 0.5) / s, 380 + n + 20 - (c[1] + 0.5) / s)
+                for n, c in enumerate(self.centres(path))]
+
+    @staticmethod
+    def model(points, t, interp):
+        """Where a path puts the window at time t: the last point at or before t, moving toward the next
+        one when linear and that point is not a cut. points: (t, x, y, cut)."""
+        i = max([k for k, p in enumerate(points) if p[0] <= t + 1e-9] or [0])
+        if interp == "linear" and i + 1 < len(points) and not points[i + 1][3] and points[i + 1][0] > points[i][0] and t > points[i][0]:
+            a, b = points[i], points[i + 1]
+            return tuple(a[k] + (b[k] - a[k]) * (t - a[0]) / (b[0] - a[0]) for k in (1, 2))
+        return points[i][1:3]
+
+    def run_path(self, doc, name, *flags, expect_fail=False, dry=False):
+        path = self.dir / f"{name}.json"
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        out = self.dir / f"{name}.mp4"
+        out.unlink(missing_ok=True)
+        proc = script("fit.py", self.src, "--aspect", "1:1", "--fit", "crop", "--crop-path", path, *flags, "-o", out, "--json",
+                      *(["--dry-run"] if dry else []), expect_fail=expect_fail)
+        return json.loads(proc.stdout), out
+
+    def plain(self, points):
+        return {"width": self.WIN, "height": self.WIN, "points": [{"t": t, "x": x, "y": y} for t, x, y in points]}
+
+    def fixed_crop(self):
+        out = self.dir / "fixed.mp4"
+        script("fit.py", self.src, "--aspect", "1:1", "--fit", "crop", "-o", out)
+        return out
+
+    def assert_windows(self, got, points, interp, tol=1.5):
+        for n in range(self.FRAMES):
+            want = self.model(points, n / self.FPS, interp)
+            self.assertIsNotNone(got[n], n)
+            self.assertLessEqual(max(abs(got[n][0] - want[0]), abs(got[n][1] - want[1])), tol, (n, got[n], want))
+
+    def test_the_fixture_square_moves_along_the_stated_path(self):
+        """The property every other test rests on: frame n has the square at left 380 + 4n, top 380 + n."""
+        boxes = self.square_boxes(self.src, self.SW, self.SH)
+        self.assertEqual(len(boxes), self.FRAMES)
+        for n in (0, 1, 50, 99):
+            self.assertEqual(boxes[n], (380 + 4 * n, 380 + n, 419 + 4 * n, 419 + n), n)
+
+    def test_a_window_that_follows_the_square_keeps_it_at_the_centre_of_the_output(self):
+        """Acceptance 1: the path follows the square (a point every 0.4 s, the window 20 px up-left of it);
+        the square's centre on every frame is within 2 px of the output's centre after the 1.35x scale."""
+        points = [(0.4 * k, 40 * k, 10 * k) for k in range(11)]
+        doc, out = self.run_path(self.plain(points), "follow")
+        self.assertEqual(doc["crop_path"], {"source": str(self.dir / "follow.json"), "schema": "plain", "points": 11, "interpolation": "linear",
+                                            "window": {"width": 800, "height": 800}, "first_t": 0.0, "last_t": 4.0, "clamped_points": 0})
+        centres = self.centres(out)
+        self.assertEqual(len(centres), self.FRAMES)
+        for n, c in enumerate(centres):
+            self.assertIsNotNone(c, n)
+            self.assertLessEqual(max(abs(c[0] - 539.5), abs(c[1] - 539.5)), 2.0, (n, c))
+        # it is the window that did it: a fixed centre crop of the same clip puts the square far from the centre
+        self.assertGreater(max(abs(c[0] - 539.5) for c in self.centres(self.fixed_crop()) if c), 100)
+
+    def test_step_holds_each_point_and_a_repeated_time_is_a_cut(self):
+        """Acceptance 2 (and 3 for a plain document): with step the window on each frame is the last point at
+        or before the frame's time, and two points at one time move it on that frame, never over several."""
+        points = [(0.0, 0, 0), (1.0, 200, 0), (2.0, 400, 100), (2.0, 400, 200), (3.0, 600, 200)]
+        doc, out = self.run_path(self.plain(points), "step", "--crop-path-interp", "step")
+        self.assertEqual(doc["crop_path"]["interpolation"], "step")
+        got = self.windows(out)
+        self.assert_windows(got, [(t, x, y, False) for t, x, y in points], "step")
+        # just before and just after a point the window has moved by the whole step, in one frame
+        for n, step in ((24, (200, 0)), (49, (200, 200)), (74, (200, 0))):
+            moved = (got[n + 1][0] - got[n][0], got[n + 1][1] - got[n][1])
+            self.assertLessEqual(max(abs(moved[0] - step[0]), abs(moved[1] - step[1])), 1.5, (n, moved))
+
+    def test_linear_moves_between_points_and_never_slides_into_a_jump(self):
+        points = [(0.0, 0, 0), (1.0, 200, 100), (2.0, 400, 100), (2.0, 400, 200), (3.5, 600, 200)]
+        doc, out = self.run_path(self.plain(points), "linear_jump")
+        got = self.windows(out)
+        self.assert_windows(got, [(t, x, y, False) for t, x, y in points], "linear")
+        step = got[25][0] - got[24][0]
+        self.assertTrue(0 < step < 20, f"linear moves a little on every frame, got {step}")
+        self.assertAlmostEqual(got[50][1] - got[49][1], 100, delta=3)  # the jump at 2.0 s is on one frame
+
+    def test_a_reframe_document_cuts_at_a_shot_boundary_and_says_its_schema(self):
+        """Acceptance 3: reframe@1 windows move linearly inside a shot; the next shot's first window is a cut
+        (the window holds the last of the shot before until that frame). size and frame_size are read."""
+        rows = [(0.5 * k, 0 if k < 4 else 1, 60 * k if k < 4 else 400 + 40 * (k - 4), 0) for k in range(8)]
+        doc = {"schema": "detection-skill/reframe@1", "frame_size": {"width": 1920, "height": 1080},
+               "window": {"width": 800, "height": 800},
+               "windows": [{"t": t, "shot": s, "x": x, "y": y, "width": 800, "height": 800, "subject": "a", "subject_inside": True}
+                           for t, s, x, y in rows]}
+        result, out = self.run_path(doc, "reframe")
+        self.assertEqual((result["crop_path"]["schema"], result["crop_path"]["points"], result["crop_path"]["window"]),
+                         ("detection-skill/reframe@1", 8, {"width": 800, "height": 800}))
+        got = self.windows(out)
+        self.assert_windows(got, [(t, x, y, k > 0 and rows[k - 1][1] != s) for k, (t, s, x, y) in enumerate(rows)], "linear")
+        # frame 49 still holds shot 0's last window (180), frame 50 is the new shot's first (400): no slide
+        for n, x in ((47, 180), (48, 180), (49, 180), (50, 400), (51, 400 + 40 * 0.04 / 0.5)):
+            self.assertAlmostEqual(got[n][0], x, delta=1.5, msg=n)
+
+    def probe_frames(self, path):
+        proc = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=width,height",
+                               "-of", "csv=p=0", str(path)], capture_output=True, text=True, check=True)
+        return sorted({",".join(line.split(",")[:2]) for line in proc.stdout.split()})
+
+    def test_the_output_has_the_fixed_crops_size_frames_rate_duration_and_streams(self):
+        """Acceptance 4: against `--fit crop` of the same input with a fixed anchor."""
+        doc, out = self.run_path(self.plain([(0.0, 0, 0), (2.0, 400, 100)]), "same_shape")
+        fixed = self.fixed_crop()
+        a, b = probe(str(out)), probe(str(fixed))
+        self.assertEqual(self.probe_frames(out), ["1080,1080"])
+        self.assertEqual(self.probe_frames(fixed), ["1080,1080"])
+        self.assertEqual((a["video"]["width"], a["video"]["height"], a["video"]["fps"]), (b["video"]["width"], b["video"]["height"], b["video"]["fps"]))
+        self.assertLessEqual(abs(a["duration"] - b["duration"]), 1 / self.FPS)
+        self.assertEqual(len(self.square_boxes(out, 1080, 1080)), len(self.square_boxes(fixed, 1080, 1080)))
+        kinds = lambda path: sorted(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
+                                                   capture_output=True, text=True, check=True).stdout.split())
+        self.assertEqual(kinds(fixed), ["audio", "subtitle", "video"])
+        self.assertEqual(kinds(out), kinds(fixed))
+
+    def test_a_path_shorter_than_the_clip_holds_its_ends_and_says_so(self):
+        """Acceptance 6: the first point before first_t, the last point after last_t, said in notes."""
+        doc, out = self.run_path(self.plain([(1.0, 100, 50), (2.0, 300, 150)]), "short")
+        got = self.windows(out)
+        for n in (0, 10, 24):
+            self.assertAlmostEqual(got[n][0], 100, delta=1.5)
+        for n in (50, 75, 99):
+            self.assertAlmostEqual(got[n][0], 300, delta=1.5)
+        notes = " ".join(doc["notes"])
+        self.assertIn("first point is at 1s", notes)
+        self.assertIn("last point is at 2s", notes)
+        doc, _ = self.run_path(self.plain([(0.0, 0, 0), (4.0, 400, 0)]), "full", dry=True)
+        self.assertEqual([n for n in doc.get("notes", []) if "--crop-path" in n], [], "a path as long as the clip says nothing")
+
+    def test_a_dry_run_reports_the_path_without_decoding_and_a_long_path_is_not_one_expression(self):
+        """Acceptance 7, and the long path of the issue: thousands of points reach ffmpeg as a command
+        file, so the command line stays short."""
+        points = [(k * 0.0008, 2 * (k // 3000), 2 * (k // 5000)) for k in range(5000)]
+        doc, out = self.run_path(self.plain(points), "long_dry", dry=True)
+        self.assertFalse(out.exists())
+        self.assertEqual((doc["crop_path"]["points"], doc["crop_path"]["last_t"]), (5000, 4999 * 0.0008))
+        line = " ".join(doc["commands"])
+        self.assertIn("sendcmd=f=", line)
+        self.assertLess(len(line), 2000, line[:300])
+        done, out = self.run_path(self.plain(points), "long_real")
+        self.assertEqual(done["crop_path"]["points"], 5000)
+        self.assertEqual(len(self.centres(out)), self.FRAMES)
+
+    def test_a_path_that_cannot_be_followed_is_refused_before_ffmpeg_runs(self):
+        """Acceptance 5, with the file's own checks. Each is kind input, names the file and writes nothing."""
+        win = lambda **kw: dict(self.plain([(0.0, 0, 0), (1.0, 200, 100)]), **kw)
+        reframe = lambda **kw: dict({"schema": "detection-skill/reframe@1", "frame_size": {"width": 1920, "height": 1080},
+                                      "window": {"width": 800, "height": 800},
+                                      "windows": [{"t": 0.0, "shot": 0, "x": 0, "y": 0, "width": 800, "height": 800}]}, **kw)
+        cases = {
+            "times go back": (self.plain([(1.0, 0, 0), (0.5, 2, 2)]), "crop_path_invalid", "must not decrease"),
+            "a negative time": (self.plain([(-1.0, 0, 0)]), "crop_path_invalid", "before 0"),
+            "a window past the right edge": (self.plain([(0.0, 1200, 0)]), "crop_path_window", "outside the 1920x1080 frame"),
+            "a window past the bottom": (self.plain([(0.0, 0, 400)]), "crop_path_window", "outside the 1920x1080 frame"),
+            "an odd x": (self.plain([(0.0, 3, 0)]), "crop_path_window", "must be even"),
+            "an odd size": (win(width=799), "crop_path_window", "even"),
+            "a size that is not the aspect": (win(width=800, height=400), "crop_path_window", "not --aspect 1:1"),
+            "a frame_size that is not the input's": (reframe(frame_size={"width": 1280, "height": 720}), "crop_path_window", "frame_size"),
+            "a window of another size in a reframe document": (
+                reframe(windows=[{"t": 0, "shot": 0, "x": 0, "y": 0, "width": 600, "height": 600}]), "crop_path_window", "one window size"),
+            "an empty path": (win(points=[]), "crop_path_invalid", "at least one point"),
+            "an empty reframe document": (reframe(windows=[]), "crop_path_invalid", "at least one point"),
+            "an entry without a time": (win(points=[{"x": 0, "y": 0}]), "crop_path_invalid", "numeric t, x and y"),
+            "a fractional x": (win(points=[{"t": 0, "x": 1.5, "y": 0}]), "crop_path_invalid", "whole number"),
+            "another schema": (reframe(schema="something/else@1"), "crop_path_invalid", "is not detection-skill/reframe@1"),
+            "a list, not an object": ([1, 2], "crop_path_invalid", "JSON object"),
+            "too many points": (win(points=[{"t": k * 1e-4, "x": 0, "y": 0} for k in range(100001)]), "crop_path_invalid", "more than the 100000"),
+        }
+        for name, (doc, reason, words) in cases.items():
+            with self.subTest(case=name):
+                result, out = self.run_path(doc, "refused", expect_fail=True)
+                err = result["error"]
+                self.assertEqual((err["kind"], err["reason"]), ("input", reason), err)
+                self.assertIn(words, err["message"])
+                self.assertIn("refused.json", err["message"])
+                self.assertFalse(out.exists())
+        for name, text in (("not json", "{nope"), ("an empty file", "")):
+            with self.subTest(case=name):
+                (self.dir / "bad.json").write_text(text)
+                proc = script("fit.py", self.src, "--aspect", "1:1", "--fit", "crop", "--crop-path", self.dir / "bad.json",
+                              "-o", self.dir / "bad.mp4", "--json", expect_fail=True)
+                self.assertEqual(json.loads(proc.stdout)["error"]["reason"], "crop_path_invalid")
+        for name, path in (("a missing file", self.dir / "nothing.json"), ("a directory", self.dir)):
+            with self.subTest(case=name):
+                proc = script("fit.py", self.src, "--aspect", "1:1", "--fit", "crop", "--crop-path", path, "-o", self.dir / "bad.mp4",
+                              "--json", expect_fail=True)
+                self.assertEqual(json.loads(proc.stdout)["error"]["reason"], "crop_path_invalid")
+
+    def test_the_path_is_not_the_output_and_options_that_place_the_window_are_refused(self):
+        path = self.dir / "own.json"
+        path.write_text(json.dumps(self.plain([(0.0, 0, 0)])))
+        proc = script("fit.py", self.src, "--aspect", "1:1", "--fit", "crop", "--crop-path", path, "-o", path, "--overwrite", "--json",
+                      expect_fail=True)
+        self.assertEqual(json.loads(proc.stdout)["error"]["reason"], "output_is_input")
+        self.assertEqual(json.loads(path.read_text())["points"][0]["x"], 0, "the path file is still the path")
+        base = (self.src, "--aspect", "1:1", "--fit", "crop", "--crop-path", path, "-o", self.dir / "clash.mp4", "--json")
+        for extra, word in ((("--crop-x", "0.5"), "--crop-x"), (("--crop-y", "0"), "--crop-y"), (("--rect", "800:800:0:0"), "--rect"),
+                            (("--zoom", "in"), "--zoom"), (("--duration", "2", "--method", "trim"), "--duration"),
+                            (("--rotate", "90"), "--rotate")):
+            with self.subTest(extra=extra):
+                err = json.loads(script("fit.py", *base, *extra, expect_fail=True).stdout)["error"]
+                self.assertEqual(err["kind"], "input")
+                self.assertIn(word, err["message"])
+        for args, word in (((self.src, "--aspect", "1:1", "--crop-path", path), "--fit crop"),
+                           ((self.src, "--fit", "crop", "--crop-path", path), "--aspect"),
+                           ((self.src, "--aspect", "1:1", "--crop-path-interp", "step"), "--crop-path")):
+            with self.subTest(args=args[1:]):
+                err = json.loads(script("fit.py", *args, "-o", self.dir / "clash.mp4", "--json", expect_fail=True).stdout)["error"]
+                self.assertIn(word, err["message"])
+        self.assertFalse((self.dir / "clash.mp4").exists())
+
+    def test_a_pad_or_blur_fit_and_the_fixed_crop_do_not_report_a_path(self):
+        for fit in ("pad", "blur", "crop"):
+            doc = json.loads(script("fit.py", self.src, "--aspect", "1:1", "--fit", fit, "--dry-run", "--json").stdout)
+            self.assertNotIn("crop_path", doc, fit)
 
 
 if __name__ == "__main__":

@@ -1468,6 +1468,32 @@ class PictureTests(MediaFixtures):
         script("caption.py", "--text", self.cues, "--write-srt", srt)
         script("caption.py", self.src, "--srt", srt, "--mode", "mux", "--karaoke", "-o", OUT / "x2.mp4", expect_fail=True)
 
+    def test_caption_mux_ignores_burn_defaults_but_refuses_explicit_karaoke(self):
+        srt = OUT / "mux_brand_cues.srt"
+        srt.write_text("1\n00:00:00,100 --> 00:00:01,500\nHello world\n\n", encoding="utf-8")
+        text = OUT / "mux_brand_cues.txt"
+        text.write_text("0:00.100-0:01.500 Hello world\n", encoding="utf-8")
+        for flag, cues, style in (
+            ("--srt", srt, {"caption": {"animate": "pop", "karaoke": True}}),
+            ("--text", text, {"styles": {"caption": {"karaoke": True}}}),
+        ):
+            with self.subTest(cues=flag):
+                brand = OUT / "mux_brand.json"
+                brand.write_text(json.dumps(style), encoding="utf-8")
+                out = OUT / f"mux_brand_{cues.suffix[1:]}.mp4"
+                args = (self.src, flag, cues, "--brand", brand, "--mode", "mux")
+                doc = json.loads(script("caption.py", *args, "-o", out, "--json").stdout)
+                self.assertEqual(doc["status"], "completed", doc)
+                self.assertEqual(doc["encoder"], "copy")
+                extracted = sh("ffmpeg", "-v", "error", "-i", out, "-map", "0:s:0",
+                               "-f", "srt", "-").stdout
+                self.assertIn("Hello world", extracted)
+                proc = script("caption.py", *args, "--karaoke", "-o", OUT / "mux_explicit_karaoke.mp4",
+                              "--json", expect_fail=True)
+                error = json.loads(proc.stdout)["error"]
+                self.assertEqual(error["kind"], "input")
+                self.assertIn("--mode burn", error["message"])
+
     def test_caption_mux_refuses_an_unrecognized_container(self):
         srt = OUT / "mux_avi_cues.srt"
         script("caption.py", "--text", self.cues, "--write-srt", srt)
@@ -2229,6 +2255,25 @@ class PictureTests(MediaFixtures):
         frame = OUT / "font_inject_overlay_frame.png"
         sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", out, "-ss", "1", "-vframes", "1", frame)
         self.assertTrue(frame.exists())
+
+    def test_caption_thai_cues_are_burned_with_complex_shaping(self):
+        """#877: libass only stacks Thai tone marks on upper vowels (ที่, ปี่) with harfbuzz shaping,
+        and the subtitles= filter has no shaping option at all -- it draws shaping=simple and drops
+        the marks with ffmpeg exiting 0. Complex-script cues must go through the generated ASS, which
+        is burned with ass=...:shaping=complex; Latin cues keep the plain SRT burn."""
+        thai = OUT / "thai_shaping.srt"
+        thai.write_text("1\n00:00:00,000 --> 00:00:02,000\nนาทีที่ 85 ปี่ ชี้ ที่นี่\n", encoding="utf-8")
+        # --font keeps the run off the font gate: a CI box has no Thai face, and this test reads the
+        # filter graph, not the pixels (the coverage warning it records is not an error)
+        proc = script("caption.py", self.src, "--srt", thai, "--lang", "th", "--font", "DejaVu Sans",
+                      "--dry-run", "-o", OUT / "thai_shaping.mp4")
+        self.assertIn(":shaping=complex", proc.stderr, "Thai cues must be shaped by harfbuzz (ass=...:shaping=complex)")
+        self.assertIn("ass=filename=", proc.stderr)
+        self.assertNotIn("subtitles=filename=", proc.stderr, "the subtitles= filter cannot shape Thai")
+        latin = script("caption.py", self.src, "--text", self.cues, "--font", "DejaVu Sans",
+                       "--dry-run", "-o", OUT / "latin_shaping.mp4")
+        self.assertIn("subtitles=filename=", latin.stderr, "Latin cues keep the plain SRT burn")
+        self.assertNotIn("shaping=", latin.stderr)
 
     def test_caption_font_with_comma_and_colon_does_not_corrupt_ass_style(self):
         """caption.py's --font flows into two ASS constructs escape_drawtext() was never meant to
@@ -3237,7 +3282,9 @@ class PictureTests(MediaFixtures):
         240 px text column -- so it pinned wrong bytes. The re-pin keeps --fit-size off meaning
         exactly what it meant (the size is never shrunk); only the side margins, and the wrap
         budget that now agrees with them, differ. 2.10.3 added the header line `YCbCr Matrix: None`
-        (the colours are RGB, drawn in the video's own matrix), and nothing else."""
+        (the colours are RGB, drawn in the video's own matrix), and nothing else. 4.25.0's safe
+        zones (TikTok's sides 6 % and 17 %) re-pinned the side margins to 65 and 184, and the last
+        cue's word, wider than the narrower column at a size that is never shrunk, now breaks."""
         vert, cues = self._vertical(), self._fit_cues()
         ass = OUT / "cap_fit_off.ass"
         script("caption.py", vert, "--text", cues, "--platform", "tiktok", "--max-lines", "2",
@@ -7146,6 +7193,30 @@ class HdrLevelsAndDepthTests(unittest.TestCase):
                 got = self._yuv_at(out, 0.1, [point], depth=10)[0]
                 self.assertLessEqual(max(abs(a - b) for a, b in zip(got, want)), 1, f"{tool}: {got} vs {want}")
 
+    def test_an_rgba_still_on_the_prores_line_leaves_an_8_bit_main_alone(self):
+        """#470/#696: on --codec prores an 8-bit main and an RGBA still met in overlay's
+        format=auto, which composited the whole picture in RGB: C03028 (Y 93 / Cb 103 / Cr 192 in
+        BT.709) came out of the 10-bit ProRes as 406/386/772 for 372/412/768 away from the logo.
+        The still is made YUV in the main's own matrix (untagged read as BT.709) and the main is
+        only widened; the logo's colour is the same as on the H.264 line's BT.709 conversion."""
+        logo = OUT / "pr8_logo.png"
+        sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x2878C8:s=60x30,format=rgba",
+           "-frames:v", "1", logo)
+        for tag in ([], ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]):
+            with self.subTest(tagged=bool(tag)):
+                src = OUT / f"pr8_src{len(tag)}.mp4"
+                sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0xC03028:s=320x180:r=25:d=1",
+                   "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-c:v", "libx264", "-qp", "0", *tag, src)
+                want = self._yuv_at(src, 0.1, [(300, 170)])[0]
+                out = OUT / f"pr8_out{len(tag)}.mov"
+                doc = json.loads(script("overlay.py", src, "--image", logo, "--position", "top-left", "--codec", "prores",
+                                        "-o", out, "--json").stdout)
+                self.assertTrue(doc["verified"], doc["verification"])
+                main, inked = self._yuv_at(out, 0.1, [(300, 170), (66, 40)], depth=10)
+                self.assertEqual(main, tuple(4 * c for c in want), f"the main picture widened, not converted: {main} vs {want}")
+                # BT.709 limited 4:2:0 of 0x2878C8 is 108/171/90 (8 bit); the BT.601 one is 106/175/87
+                self.assertLessEqual(max(abs(a - 4 * b) for a, b in zip(inked, (108, 171, 90))), 8, inked)
+
 
 class CaptionDrawingAuditTests(unittest.TestCase):
     """Audit #457 (captions and text drawing) and #505: what the caption route draws, measured on
@@ -7317,6 +7388,21 @@ class CaptionDrawingAuditTests(unittest.TestCase):
                 self.assertEqual(err["kind"], "input", err)
                 self.assertTrue(err["message"].startswith("--language:"), err)
 
+    def test_a_language_hint_that_is_no_language_code_is_refused(self):
+        """caption.py --language X and graphics.py --lang 'XYZ!' were taken outside a mux and read as
+        the font pick's hint; the locale form ja_JP stays a hint (A71). runner.refuse_bad_lang."""
+        cue_file = OUT / "lang_hint.txt"
+        cue_file.write_text("0:00-0:01 hello\n", encoding="utf-8")
+        for tool, args in (("caption.py", ["--text", cue_file, "--language"]), ("graphics.py", ["--template", "title", "--title", "T", "--lang"])):
+            for value, ok in (("X", False), ("XYZ!", False), ("ja_JP", True), ("pt-BR", True)):
+                with self.subTest(tool=tool, value=value):
+                    proc = script(tool, self.src, *args, value, "--dry-run", "--json", "-o", OUT / "lang_hint.mp4", expect_fail=not ok)
+                    doc = json.loads(proc.stdout)
+                    self.assertEqual(doc["status"], "completed" if ok else "failed", doc)
+                    if not ok:
+                        self.assertEqual(doc["error"]["kind"], "input")
+                        self.assertIn("is not a language code", doc["error"]["message"])
+
     @unittest.skipIf(_no_fontconfig() or shutil.which("fc-match") is None,
                      "no fc-match here: the bold face cannot be resolved")
     def test_font_used_names_the_bold_face_libass_draws(self):
@@ -7468,7 +7554,7 @@ class CompositingAuditPictureTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 out = OUT / f"a460_odd_{mode}.mkv"
                 script("redact.py", src, "--x", str(x), "--y", str(y), "--width", str(rw), "--height", str(rh),
-                       "--mode", mode, "--block-size", "40", "--quality", "0", "--fast", "-o", out)
+                       "--mode", mode, *(["--block-size", "40"] if mode == "pixelate" else []), "--quality", "0", "--fast", "-o", out)
                 after, _w, _h = self._gray(out)
                 inside = lambda i: x <= i % w < x + rw and y <= i // w < y + rh  # noqa: E731
                 outside = [i for i in range(len(before)) if not inside(i) and before[i] != after[i]]
@@ -9044,6 +9130,26 @@ class PlacementTests(unittest.TestCase):
         self.assertIn("rendered_placement", doc["unverified"])
         dry = json.loads(script("overlay.py", self.src, "--text", "x", "--dry-run", "--json").stdout)
         self.assertNotIn("placement", dry)
+
+    def test_each_render_is_scanned_once_for_its_background_861(self):
+        """#861: min(dark) and max(light) sat inside a per-byte-value lambda, so a burn scanned every
+        sampled frame 512 times (~37 s of a 41 s caption run). Each render is now read for its
+        background once, however many frames or levels."""
+        sys.path.insert(0, str(SCRIPTS))
+        from _common import placement
+        reads = []
+
+        class Frames(bytes):
+            def __iter__(self):
+                reads.append(1)
+                return super().__iter__()
+        frame = bytearray(64 * 36)
+        frame[36 * 64 // 2 + 10:36 * 64 // 2 + 20] = b"\xff" * 10  # a 10 px line the layer drew
+        renders = iter([Frames(bytes(frame) * 3), Frames(b"\xff" * len(frame) * 3)])
+        with unittest.mock.patch.object(placement, "_render", lambda *a: next(renders)):
+            p = placement.measure_placement(["ffmpeg", "-i", "x", "-vf", "null", "o.mp4"], {}, {"width": 64, "height": 36}, [0.5, 1.0, 1.5])
+        self.assertEqual((p["measured"], p["x"], p["y"], p["width"], p["height"], p["samples"]), (True, 10, 18, 10, 1, 3))
+        self.assertEqual(len(reads), 2)
 
 
 if __name__ == "__main__":
