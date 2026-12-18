@@ -72,6 +72,8 @@ npx ffmpeg-skill
 
 編集のあと、エージェントにレビューページを頼むか（「レビューページを見せて」）、自分で `npx ffmpeg-skill review project.json --result run.json` を実行します（チェックアウトからなら `python3 scripts/_review.py`）。ローカルの HTML ファイルが 1 つできます。素材、各手順とその検査、プラットフォームのセーフエリアを重ねたスマホ枠の中の仕上がり、タイムラインが並びます。クリップや字幕の番号を押し、直したいことを書くと、エージェントへの指示文ができるので、それをコピーしてエージェントに戻します。何もアップロードされません。ページは英語、日本語、韓国語、中国語に対応しています。
 
+1 回の確認で何か所でも印を付けられます。押した番号はそれぞれ同じ指示文の 1 行になるので、全部の箇所に印を付けてからまとめてコピーできます。ページは 1 回の実行の結果を写したもので、ひとりでには更新されません。エージェントが作り直したら、新しい結果からページを作り直します（`--overwrite` で同じフォルダに上書きします）。書きかけの指示文は開いているページの中にしかないので、作り直す前にコピーしてください。ビューアは、レンダーした出力ファイルそのものを再生します。タイムラインのトラックは静止画と波形で、ブラウザの中で重ね合わせはしないので、トラックが増えてもプレビューは重くなりません。
+
 <p align="center">
   <a href="https://kajisho5.github.io/ffmpeg-skill/?lang=ja#review"><img src="site/media/review_ja.png" width="820" alt="レビューページ: 左に素材と作業の手順、中央に素材のフレームとタイムラインつきの縦型の仕上がり、右に選んだ字幕とエージェントへの指示"></a><br>
   <sub>上の講演を縦型ショートにしたもの（AI 生成の映像）をレビューページで開いたところ。</sub>
@@ -296,7 +298,7 @@ Windows の Git Bash では、Python を Microsoft Store から入れた場合�
 
 | ツール | すること |
 |---|---|
-| `render.py` | 宣言的な `project.json`（クリップ、トランジション、字幕、SNS のステッカー/フック/ミームのグラフィックスや、最終のフレームに合わせたピクチャーインピクチャーやクロマキーの `video` レイヤーを含む重ね合わせ、音楽とステムのレベル、ラウドネス、書き出し、チャプターマーカー、検査）から編集全体を書き出します。`--init`、`--dry-run`、`--stop-after`、`--cache DIR`/`--from STAGE`（変わっていない段を使い回す）。字幕のブロックは大きさの調整の方針（`fit_size`、`min_size`、`fit_size_scope`）を受け取り、実行は字幕の段の数を `caption` として報告します。`--template NAME INPUT` は同梱の納品テンプレートを書き出します（`--template all` は SNS パック全体とその表を書きます）。`--export-timeline edit.fcpxml\|.xml\|.edl\|.otio` (2.1) は書き出す代わりに、カットを Final Cut、DaVinci Resolve、Premiere 用の編集タイムラインとして書きます（`.xml` は Premiere がそのまま読み込める Final Cut Pro 7 XML / XMEML）。クリップ、速度、ディゾルブ、リンクされたクリップ音声、音楽のベッド、チャプターマーカーが引き継がれます。`.xml` では、映像ディゾルブの片側だけに音声がある場合、その音声はクロスフェードされずカットされ、タイムラインの `notes` がそれを報告します。残ったものは `not_exported` が名指しします |
+| `render.py` | 宣言的な `project.json`（クリップ、トランジション、字幕、SNS のステッカー/フック/ミームのグラフィックスや、最終のフレームに合わせたピクチャーインピクチャーやクロマキーの `video` レイヤーを含む重ね合わせ、音楽とステムのレベル、ラウドネス、書き出し、チャプターマーカー、検査）から編集全体を書き出します。`--init`、`--dry-run`、`--stop-after`、`--cache DIR`/`--from STAGE`（変わっていない段を使い回す）。字幕のブロックは大きさの調整の方針（`fit_size`、`min_size`、`fit_size_scope`）を受け取り、実行は字幕の段の数を `caption` として報告します。`--template NAME INPUT` は同梱の納品テンプレートを書き出します（`--template all` は SNS パック全体とその表を書きます）。`--export-timeline edit.fcpxml\|.xml\|.edl\|.otio` (2.1) は書き出す代わりに、カットを Final Cut、DaVinci Resolve、Premiere 用の編集タイムラインとして書きます（`.xml` は Premiere がそのまま読み込める Final Cut Pro 7 XML / XMEML）。クリップ、速度、ディゾルブ、リンクされたクリップ音声、音楽のベッド、チャプターマーカーが引き継がれます。`.xml` では、映像ディゾルブの片側だけに音声がある場合、その音声はクロスフェードされずカットされ、タイムラインの `notes` がそれを報告します。また `.xml` は `overlays[]` の `image`・`logo`・`video` 項目をそれぞれの映像トラック上にタイミング・`position`・`scale`・`opacity` つきで書き出します。残ったものは `not_exported` が名指しします |
 | `batch.py` | 手順のレシピかプロジェクトを、内容のハッシュによるキャッシュつきでフォルダに適用します。`--watch`。`--jobs N` は共通の `--timeout` 1 つの下で複数のファイルを同時に処理します。書き出す手順は `{out}` か自分の `-o`/`--output` を名指しする必要があります。代わりに既定の出力に書く手順は断ります（`step_writes_without_out`） |
 | `multicam.py` | 何台のカメラや録音機でも音声でそろえ（ズレ補正つき）、切り替えのリストに沿ってカメラを切り替えます。`--switch energy` は手で作ったリストの代わりに、その瞬間いちばん音の大きいカメラに自動で切り替えます（誰が話しているかの代わりに音のレベルを使います。話者の識別は無いので、話す人それぞれが自分のカメラのマイクに入っている必要があります）。`--min-shot`（ショットの最短の長さ）と `--edl`（CMX の EDL ではなく単純な START-END のカットリストを書きます。Premiere/Resolve 用には `--write-project` のあと `render.py --export-timeline`） |
 | `verify.py` | 実機のファイルでツール一式を動かし、手順ごとに PASS / FAIL を報告します |
@@ -394,12 +396,14 @@ Windows では、Python を Microsoft Store から入れた場合にだけ `pyth
 小さな編集の作業には、サーバーの `env` を
 `{"FFMPEG_SKILL_MCP_TOOLS": "probe,cut,fit,export,check"}`
 にします。クリップを調べ、切り、組み直し、書き出し、検査するツールが並びます。字幕には `caption` を足すか、`prompts/list` のレシピを使います。ツールの名前はカンマで区切り、応答は契約の順番を保ちます。`FFMPEG_SKILL_MCP_FULL=1` が優先され、すべてのツールを並べます。並んでいないツールも名前で呼べます。[名前のリストの契約](docs/contract.md#default-toolslist-surface-core-12-opt-in-for-all-41) を見てください。
+プロジェクトファイルで編集するエージェントには、いちばん小さい `render,probe,look,check` で足ります。プロジェクトに書いた段は `render.py` がすべて実行します。
 
-| `tools/list` の設定 | 測った JSON-RPC の応答 | 1 トークン 4 バイトとしたおよそのトークン数 |
+| `tools/list` の設定（4.40.25 で測定） | JSON-RPC の応答 | 1 トークン 4 バイトとしたおよそのトークン数 |
 | --- | ---: | ---: |
-| 既定の 12 個 | 75.4 kB | 19,000 |
-| 全 41 個 | 193.8 kB | 48,000 |
-| 上の 5 つのツールの編集用リスト | 26.4 kB | 6,600 |
+| 既定の 12 個 | 81.4 kB | 20,000 |
+| 全 41 個 | 200.2 kB | 50,000 |
+| 上の 5 つのツールの編集用リスト | 27.4 kB | 6,800 |
+| `render,probe,look,check` | 17.6 kB | 4,400 |
 
 バイト数は JSON-RPC の外側と最後の改行を含みます。トークン数はクライアントとトークナイザーによります。
 
@@ -606,7 +610,7 @@ ffmpeg-skill は、手元にある映像を、このマシンで、フラグが�
 
 ### GPU でエンコードしますか？
 
-ツールが実際に使う GPU のエンコードの経路は、Apple Silicon の上の Apple VideoToolbox（h264、hevc、prores）と、macOS 以外の NVIDIA NVENC（`h264_nvenc`/`hevc_nvenc`。SDR だけで、HDR のソースは CPU のまま）です。`--hw` はその呼び出しでそれを頼みます。`FFMPEG_SKILL_HW=1` は、`export.py` の納品プリセット以外の再エンコードするすべてのツールで既定にします。プリセットは自分で `--hw` を受け取ります（プロジェクト全体なら `render.py --hw`）。AV1 は SVT-AV1 のままです。QSV、VAAPI、AMF は、ffmpeg のビルドに組み込まれていれば `doctor --json` の `gpu_encoders` が報告しますが、それでエンコードするツールはありません。明示しないと使わないという決まりの例外は 1 つのビルドだけです。`libx264` も `libx265` も無く、`h264_videotoolbox` か `hevc_videotoolbox` があるビルドでは、そうしたエンコードは `--hw` なしで VideoToolbox を使い、結果は `hw.source` が `"auto"` だと言います。`--no-hw` なら CPU のエンコーダーを頼めます。ハードウェアやドライバーが断った GPU の作業は CPU で再エンコードし、結果がそう言います（`hw.fallback`）。GPU のエンコードは、CPU のエンコードと同じではないという `notes` の行を足します。
+GPU は要りません。頼まない限り（`--hw`、`FFMPEG_SKILL_HW=1`、`FFMPEG_SKILL_ENCODE` の `hw=1`。ビルドの例外は 1 つで、下にあります）ツールは CPU でエンコードし、ffmpeg-skill は言語モデルを動かしません（[動作環境](#requirements)を参照）。ツールが実際に使う GPU のエンコードの経路は、Apple Silicon の上の Apple VideoToolbox（h264、hevc、prores）と、macOS 以外の NVIDIA NVENC（`h264_nvenc`/`hevc_nvenc`。SDR だけで、HDR のソースは CPU のまま）です。`--hw` はその呼び出しでそれを頼みます。`FFMPEG_SKILL_HW=1` は、`export.py` の納品プリセット以外の再エンコードするすべてのツールで既定にします。プリセットは自分で `--hw` を受け取ります（プロジェクト全体なら `render.py --hw`）。AV1 は SVT-AV1 のままです。QSV、VAAPI、AMF は、ffmpeg のビルドに組み込まれていれば `doctor --json` の `gpu_encoders` が報告しますが、それでエンコードするツールはありません。明示しないと使わないという決まりの例外はコーデックごとに決まります。Apple Silicon で、`libx264`（または `libx265`）が無くて `h264_videotoolbox`（または `hevc_videotoolbox`）がある ffmpeg のビルドでは、そのコーデックの H.264（または HEVC）のエンコードは `--hw` なしで VideoToolbox を使い（`export.py` のプリセットも同じですが、`silence.py --profile` / `verify.py --profile` による pacing `.mp4` の納品と検証は対象外で、`libx264` を直接求めます）、結果は `hw.source` が `"auto"` だと言います。`--no-hw` なら CPU のエンコーダーを頼めます。ハードウェアやドライバーが断った GPU の作業は CPU で再エンコードし、結果がそう言います（`hw.fallback`）。GPU のエンコードは、CPU のエンコードと同じではないという `notes` の行を足します。
 
 <a id="ffmpeg-compatibility"></a>
 
@@ -759,6 +763,8 @@ codex plugin add ffmpeg-skill@ffmpeg-skill
 
 これらのホストがプラグインのスキルを見つけるのは `skills/ffmpeg-skill/SKILL.md` だけで、これはルートの `SKILL.md` から作ったコピーです（`.github/scripts/build_plugin_skill.py`。古くなるとテストが失敗します）。Cursor のプラグインのマニフェスト（`.cursor-plugin/plugin.json`）は Cursor Marketplace のためにリポジトリにあります。Cursor の説明に従っていますが、まだ審査を通っていません。Codex のマニフェストは [`.codex-plugin/plugin.json`](.codex-plugin/plugin.json) です。Claude と Cursor のマニフェストは変わっていません。
 
+プラグインは丸ごとインストールしてください。そのスキルのファイルは `scripts/`、`references/`、`templates/` を 2 つ上のディレクトリ（`../../scripts/`）に探すので、`skills/ffmpeg-skill/SKILL.md` だけを複製するスキルマネージャーや、構成を平らにするものでは、それらのパスがどこも指さず、ツールを動かせません。コピーに `scripts/` が無いとき、生成されたスキルのファイルは、エージェントにファイルの隣かプラグインのキャッシュで `scripts/` を探させ、見つからなければ止まってプラグインを丸ごと入れ直すよう頼ませます。スキルのディレクトリを 1 つだけ複製するマネージャーには `npx ffmpeg-skill` を使ってください。その `SKILL.md` の隣に `scripts/` があります。
+
 プラグインはスキルを `ffmpeg-skill:ffmpeg-skill` という名前空間に置きます。マニフェストは、バージョンがリリースごとに自動で追従する [.claude-plugin/plugin.json](.claude-plugin/plugin.json) と、[.claude-plugin/marketplace.json](.claude-plugin/marketplace.json)（と対応する [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json)）です。後者は `plugin` ブランチの `ffmpeg-skill/` ディレクトリを名指しします。動いているスキルが読む 2.7 MB で、リリースごとに作り直され、28 MB のリポジトリではありません。`--sparse .claude-plugin` は Claude のマーケットプレイスのチェックアウトも小さく保ちます（3.4.0 で測ると、Claude Code 2.1.322 で 50 MB ではなく 1.1 MB、Codex 0.167 で 66 MB ではなく 2.2 MB）。付けなくてもインストールは同じで、そのチェックアウトが大きくなるだけです。`git-subdir` の出どころには Claude Code 2.1.69 以降が必要です（Ubuntu 22.04 のように git が 2.39 より古いところでは 2.1.288 以降。Claude Code の変更履歴によるもので、ここでは動かしていません）。それより古ければ Claude Code を更新するか `npx ffmpeg-skill` を使ってください。2.17.1 より前の README にあった 1 行の `claude plugin install kajisho5/ffmpeg-skill` は、マーケットプレイスのファイルが無かったので動きませんでした。
 
 Gemini CLI はその大きさの例外です。リポジトリの URL での `gemini extensions install` は既定のブランチを複製するので、そのインストールは plugin ブランチではなくリポジトリ全体（約 28 MB: テスト、評価、デモのギャラリー）です。動きますし、ここに挙げた方法でスキルに必要なもの以上をコピーするのはこれだけです。
@@ -850,6 +856,7 @@ npx ffmpeg-skill doctor --json              # checks the invoked npm package, no
 
 - FFmpeg 6.1 以上（3.0.0 で 5.x をやめ、古いビルドは断ります）。少なくとも 1 つのツールが必要とするもの（なので `doctor` の `ok` にはすべてが必要）: `libx264`、`aac`、そして `drawtext`、`subtitles`（libass）、`loudnorm`、`xfade`、`acrossfade`、`amix`、`overlay`、`scdet`、`silencedetect`、`cropdetect`、`tile`、`tpad`、`boxblur`、`hqdn3d`、`yadif`、`reverse`、`rotate`、`showwaves`、`v360`、`xstack`、`vidstabdetect`/`vidstabtransform`（libvidstab、`stabilize.py` だけ）のフィルター。`doctor --json` はこれらを `capabilities.required` に並べます。使うフラグのときだけ必要なもの: `libx265`、`prores_ks`、`libzimg` / `zscale`、`libmp3lame`、`libopus`、`libvorbis`、`ass` フィルター。どれがあるかは `doctor` が言います。apt と gyan.dev のビルドにはすべて入っています。Homebrew のボトルには `libass` / `libfreetype` / `libzimg` の無いものがあり、`doctor` は無いと報告します。
 - Python 3.10 以上、標準ライブラリだけ（3.0.0 で 3.9 をやめました）
+- GPU、VRAM、ローカルの LLM は要りません。ffmpeg-skill は言語モデルを含まず、既定では CPU で FFmpeg を動かします。映像のエンコードで GPU を使うのは `--hw`、`FFMPEG_SKILL_HW=1`、`FFMPEG_SKILL_ENCODE` の `hw=1` のいずれかで頼んだときだけです。例外は 1 つで、コーデックごとに決まります。Apple Silicon で、`libx264`（または `libx265`）が無くて対応する VideoToolbox のエンコーダーがある ffmpeg のビルドでの H.264（または HEVC）のエンコードは、選べる CPU のエンコーダーが無いので、頼まなくても VideoToolbox を使います（`silence.py --profile` / `verify.py --profile` による pacing `.mp4` の納品と検証は対象外で、`libx264` を直接求めます。`--no-hw` なら CPU を頼めます。[GPU でエンコードしますか？](#does-it-encode-on-the-gpu)）。呼び出すコーディングエージェント（Claude Code、Cursor、Codex など）はクラウドのサービスでもローカルのモデルでも構いません。その選択は映像の処理とは別で、あなたが決めます。文字起こしは、頼んだときだけローカルの音声エンジンを使います。FFmpeg の映像エンコードとは異なり、一部のローカル音声エンジン（openai-whisper、whisper.cpp、parakeet-mlx など。faster-whisper は CPU で動きます）は、自身の既定により CUDA や Metal などの GPU を自動で使うことがあります。
 - Node 16 以上は `npx` のインストーラーにだけ必要です
 
 `doctor` 自身の確認の呼び出し（`ffmpeg -filters`/`-encoders`/`-bsfs`/`-version`）は 10 秒でタイムアウトし、いつまでも待たずに `failed` と報告します。これらは速いはずのものです。各ツールの実際のメディア処理の `ffmpeg` の呼び出し（cut、fit、caption など）は `--timeout`（既定 1800 秒、`FFMPEG_SKILL_TIMEOUT`、`0` = 上限なし）の下で動きます。上限を超えるとプロセスを終了させ、途中までの出力を消し、`kind: timeout`（終了コード 124）として失敗を報告します。正当に長い `--accurate` の再エンコードは、上限なしで動かすのではなく上限を上げてください。`-nostdin` を常に渡すので、stdin を待って止まる ffmpeg のプロセスは起きません。

@@ -768,12 +768,12 @@ def sh(script: str, *argv: Any, extra: List[str] = None, stage: str = None, env:
     cache instead of re-encoded. `stages_done` is unchanged either way: a cached stage is still
     a stage that happened.
     """
-    if (INTERMEDIATE["preset"] and script in _X264_STAGES
+    if (INTERMEDIATE["preset"] and script in _X264_STAGES and (INTERMEDIATE["scope"] == "all" or stage == "clips")
             and "--preset" not in [str(a) for a in argv] + (extra or [])):
         extra = (extra or []) + ["--preset", INTERMEDIATE["preset"]]
         if not INTERMEDIATE["applied"]:
-            info(f"intermediate stages: preset {INTERMEDIATE['preset']} (the export re-encodes them; "
-                 "--intermediate-preset medium for the stages' own default)")
+            info(f"intermediate stages: preset {INTERMEDIATE['preset']} (the {'export' if INTERMEDIATE['scope'] == 'all' else 'join'} "
+                 "re-encodes them; --intermediate-preset medium for the stages' own default)")
         INTERMEDIATE["applied"] = True
     full = [str(a) for a in argv] + (extra or [])
     dest = full[full.index("-o") + 1] if "-o" in full[:-1] else None
@@ -961,7 +961,7 @@ CACHE: Dict[str, Any] = _fresh_cache()
 # `ultrafast` was faster still (26 s) but measurably worse (0.9814). `--intermediate-preset medium`
 # restores the stages' own default.
 _X264_STAGES = frozenset({"cut.py", "fit.py", "join.py", "silence.py", "caption.py", "graphics.py", "overlay.py", "waveform.py"})
-INTERMEDIATE: Dict[str, Any] = {"preset": None, "applied": False}
+INTERMEDIATE: Dict[str, Any] = {"preset": None, "applied": False, "scope": "all"}
 
 
 def _intermediate_used() -> Optional[str]:
@@ -1437,6 +1437,33 @@ def export_timeline(proj: Dict[str, Any], rel, dest: str, project_path: str) -> 
     paths = [rel(c["src"]) for c in proj.get("clips") or [] if c.get("src")]
     if (proj.get("audio") or {}).get("music"):
         paths.append(rel(proj["audio"]["music"]))
+    brand = None
+    guarded: List[str] = []
+    if fmt == "xmeml" and proj.get("overlays"):
+        overlays = proj["overlays"]
+        if not isinstance(overlays, list):
+            die(f"overlays: must be a list of objects [{{...}}], got {type(overlays).__name__} {overlays!r:.60}", kind="input")
+        if any(isinstance(ov, dict) and (ov.get("logo") or ov.get("image") or ov.get("video")) for ov in overlays) and proj.get("brand"):
+            if not isinstance(proj["brand"], str):
+                die(f"brand: must be a file path, got {type(proj['brand']).__name__}", kind="input")
+            brand_path = rel(proj["brand"])
+            brand = load_brand(brand_path)
+            guarded.append(brand_path)
+        for i, ov in enumerate(overlays):
+            if not isinstance(ov, dict):
+                die(f"overlays[{i}]: must be an object {{...}}, got {type(ov).__name__} {ov!r:.60}", kind="input")
+            if ov.get("logo"):
+                if not brand or not brand.get("logo"):
+                    die(f"--export-timeline: overlays[{i}]: logo needs a brand.json with a 'logo' entry", kind="input")
+                paths.append(brand["logo"])
+            elif ov.get("image"):
+                if not isinstance(ov["image"], str):
+                    die(f"--export-timeline: overlays[{i}].image: must be a file path", kind="input")
+                paths.append(rel(ov["image"]))
+            elif ov.get("video"):
+                if not isinstance(ov["video"], str):
+                    die(f"--export-timeline: overlays[{i}].video: must be a file path", kind="input")
+                paths.append(rel(ov["video"]))
     probes: Dict[str, Dict[str, Any]] = {}
     for path in paths:
         if path in probes:
@@ -1466,7 +1493,7 @@ def export_timeline(proj: Dict[str, Any], rel, dest: str, project_path: str) -> 
             die(f"--export-timeline: fit.fit {fit['fit']!r}: use pad, crop or blur (fit.py's --fit)", kind="input")
         frame.update({k: fit[k] for k in ("aspect", "fit", "width", "height", "fps") if fit.get(k) is not None})
     try:
-        tl = tlmod.build(dict(proj, frame=frame), probes, rel)
+        tl = tlmod.build(dict(proj, frame=frame), probes, rel, brand=brand)
         if isinstance(fit, dict) and fit.get("fps") is not None:
             tl["rate_source"] = "fit.fps"
         text = tlmod.WRITERS[fmt](tl)  # a writer refuses what its format cannot hold (EDL: 999 events, 24 h)
@@ -1474,7 +1501,7 @@ def export_timeline(proj: Dict[str, Any], rel, dest: str, project_path: str) -> 
         die(f"--export-timeline: {exc}", kind="input")
     report = tlmod.summary(tl, fmt)
     chapter_file = rel(proj["chapters"]) if isinstance(proj.get("chapters"), str) else ""
-    guard_sidecar(dest, project_path, chapter_file, *paths)
+    guard_sidecar(dest, project_path, chapter_file, *paths, *guarded)
     verification: List[Dict[str, Any]] = []
     if not STATE.dry_run:
         try:
@@ -1990,9 +2017,9 @@ def main() -> int:
                          "default for a refused plan: <plan>.audit.jsonl next to it. A record that cannot be written is a "
                          "warning, never a failure")
     ap.add_argument("--intermediate-preset", default="superfast", choices=X264_PRESETS,
-                    help="x264/x265 preset of the stages before an encoding export (default superfast: the export "
-                         "re-encodes them, and its own preset sets the delivered quality); medium = the stages' own default. "
-                         "Not used without an export stage, with --stop-after before it, with --fast, or for a copy export")
+                    help="x264/x265 preset of the stages before an encoding export, and of the clip cuts before a join of 2+ clips "
+                         "(default superfast: a later stage re-encodes them); medium = the stages' own default. "
+                         "Not used with --stop-after before that stage, with --fast, or for a copy export")
     ap.add_argument("--compare-project", metavar="OLD.json",
                     help="the project of the previous render (its output is the reference): the change the two projects "
                          "differ by becomes check.py's --expect-changed/--expect-audio-changed/--expect-removed, checked "
@@ -2245,10 +2272,12 @@ def main() -> int:
     # a malformed "export" is refused by the export stage with its own message; here it only means
     # "no encoding export", never a traceback before that refusal
     ex_preset = str(ex_cfg.get("preset") or "") if isinstance(ex_cfg, dict) else ""
-    if (ex_preset and "copy" not in PRESETS.get(ex_preset, {}).get("video", [])
-            and args.stop_after in (None, "export") and args.intermediate_preset != "medium" and not STATE.fast
-            and "preset" not in STATE.encode_policy):  # a house preset ($FFMPEG_SKILL_ENCODE) is every stage's (#576)
-        INTERMEDIATE["preset"] = args.intermediate_preset
+    # a house preset ($FFMPEG_SKILL_ENCODE) is every stage's (#576). Without an encoding export, two or
+    # more clips still meet join.py, which re-encodes every one (render never joins with --copy): their
+    # cuts are intermediates too, and only they take the preset then (scope "clips")
+    export_re = bool(ex_preset) and "copy" not in PRESETS.get(ex_preset, {}).get("video", []) and args.stop_after in (None, "export")
+    if (export_re or len(clips) > 1 and not proj.get("audiogram") and args.stop_after != "clips") and args.intermediate_preset != "medium" and not STATE.fast and "preset" not in STATE.encode_policy:
+        INTERMEDIATE.update(preset=args.intermediate_preset, scope="all" if export_re else "clips")
     stages_done: List[str] = []
     captioned_srt: Optional[Dict[str, Any]] = None
     # what the caption stage reported (wrapped/split counts and the fit-size keys), so a caller

@@ -1180,7 +1180,9 @@ overlays, audiogram; x265 on the HDR path) encode with this preset instead of `m
 preset sets the delivered quality, so the earlier `medium` passes cost time the file does not
 keep: a 30 s 1080p reels render took 41.7 s instead of 51.8 s on FFmpeg 8.0.1 (SSIM 0.997
 between the two deliveries); `superfast` (2.16) took it to 30 s from veryfast's 33 s on 8.0.1, the
-same time on 6.1, at the same quality. `medium` restores the stages' default; `--fast` still overrides
+same time on 6.1, at the same quality. Without an export, a project of two or more clips still re-encodes
+every clip in the join, so the clip cuts alone take this preset (the join keeps `medium`): two 4 s 1080p
+clips rendered in 25.0 s instead of 37.4 s at the same quality. `medium` restores the stages' default; `--fast` still overrides
 everything; a stage given its own `--preset` keeps it. The result names it as
 `intermediate_preset` (`null` when not applied, and on a one-encode render, which has no intermediate).
 `--export-timeline FILE` (2.1) writes the project's cut as an editor timeline instead of
@@ -1217,8 +1219,13 @@ in/out/duration in the speed-adjusted sequence timebase, so `out - in` equals `e
 video and linked A1 clipitems carry the matching constant Time Remap effect (`mediatype` video
 and audio respectively). A1 gets the matching Cross Fade (+3dB) under a
 video dissolve when both clips have sound; in XMEML, when only one has, the sound is cut, not faded, and
-`timeline.notes` says so. The music bed stays on its own track. Everything else in the project -- captions,
-graphics, overlays, the silence cut, fit, a reframe the format cannot state (and `blur`'s
+`timeline.notes` says so. XMEML also places `image`, `logo` and `video` entries from `overlays[]` on
+their own video tracks above V1 with their `start`/`end` in sequence frames, `Basic Motion` (`scale`
+and `center` from `position`/`margin`/`platform`/`brand.safe_margin`), and `Opacity`; `text` overlays
+and unexported overlay options (`chromakey`, `fade`, or geometry when a layer's dimensions are unknown)
+stay in `timeline.not_exported`, while FCPXML, EDL and OTIO keep listing overlays in `not_exported`
+unchanged. The music bed stays on its own track. Everything else in the project -- captions,
+graphics, unexported overlays, the silence cut, fit, a reframe the format cannot state (and `blur`'s
 background), audio processing, loudness, export -- is listed in the result's
 `timeline.not_exported` and on stderr, never dropped silently. Media paths are absolute file URLs to the sources, nothing is
 copied or encoded, and the existing-output rule applies (`--overwrite` to replace). The

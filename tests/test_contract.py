@@ -121,6 +121,44 @@ def require_ffmpeg_or_skip(*binaries):
 
 
 class CorpusCoverageTests(unittest.TestCase):
+    def test_fetch_promotes_a_verified_download_over_an_existing_cache(self):
+        import corpus
+        import hashlib
+        payload = b"verified download"
+        sample = {"id": "sample", "file": "sample.mp4", "url": "https://example.invalid/sample",
+                  "max_mb": 1, "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+        for cached, force in ((None, False), (b"short", False), (b"old cache", True)):
+            with self.subTest(cached=cached, force=force), tempfile.TemporaryDirectory() as tmp, \
+                    unittest.mock.patch.object(corpus, "DEST", Path(tmp)):
+                target = Path(tmp) / sample["file"]
+                partial = target.with_suffix(".mp4.part")
+                if cached is not None:
+                    target.write_bytes(cached)
+                if force:
+                    partial.write_bytes(b"stale partial download")
+                response = io.BytesIO(payload)
+                response.status = 200
+                head = unittest.mock.Mock(headers={"Content-Length": str(len(payload))})
+                with unittest.mock.patch.object(corpus.urllib.request, "urlopen", side_effect=[head, response]):
+                    self.assertEqual(corpus.fetch(sample, force=force), target)
+                self.assertEqual(target.read_bytes(), payload)
+                self.assertFalse(partial.exists())
+
+    def test_fetch_preserves_the_existing_cache_when_the_download_breaks_its_pin(self):
+        import corpus
+        sample = {"id": "sample", "file": "sample.mp4", "url": "https://example.invalid/sample",
+                  "max_mb": 1, "bytes": 3, "sha256": "0" * 64}
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(corpus, "DEST", Path(tmp)):
+            target = Path(tmp) / sample["file"]
+            target.write_bytes(b"existing cache")
+            response = io.BytesIO(b"bad")
+            response.status = 200
+            head = unittest.mock.Mock(headers={"Content-Length": "3"})
+            with unittest.mock.patch.object(corpus.urllib.request, "urlopen", side_effect=[head, response]):
+                with self.assertRaisesRegex(RuntimeError, "downloaded file does not match"):
+                    corpus.fetch(sample, force=True)
+            self.assertEqual(target.read_bytes(), b"existing cache")
+
     def test_expect_needs_a_cached_sample_and_reports_partial_coverage(self):
         import corpus
         entries = [{"id": "one", "file": "one.mov", "expect": {"video.width": 64}},
@@ -1473,6 +1511,165 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(counts, {len([t for t in self.contract["tools"] if "alias_of" not in t])})
         self.assertIn('href="README.ja.md"', en[:en.index("\n### Review page\n")])
         self.assertIn('href="README.md"', ja[:ja.index('<a id="review-page">')])
+
+    def test_plugin_skill_copy_fallback_resolves_every_script_in_a_lone_copy(self):
+        """#896. The plugin copy of SKILL.md reaches the tools by `../../scripts/`, which holds only
+        while the plugin tree stays together; a skill manager (Magpie) copied SKILL.md alone and the
+        path pointed nowhere. The generated copy says what to do then, and the rule has to land on
+        real files: its first draft set `<skill-dir>` to `scripts/` itself, and every command, which
+        appends `scripts/` again, resolved to nothing (0 of 42 paths). So this builds the layouts
+        (intact plugin, `scripts/` beside the file, a plugin cache, nothing anywhere), applies the
+        rule the note states, and requires every script the copy names, and the `doctor` check the
+        note gives, to exist where the commands look (`<skill-dir>/scripts/NAME.py`). The READMEs
+        say the plugin is installed as a whole; the root SKILL.md, which npx installs with
+        `scripts/` beside it, does not carry the note."""
+        import importlib.util
+        import tempfile
+        spec = importlib.util.spec_from_file_location(
+            "build_plugin_skill", ROOT / ".github" / "scripts" / "build_plugin_skill.py")
+        gen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gen)
+        copy = (ROOT / "skills" / "ffmpeg-skill" / "SKILL.md").read_text(encoding="utf-8")
+        root_text = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        note = " ".join(gen.NOTE.replace("> ", "").split())
+        self.assertIn(note, " ".join(copy.replace("> ", "").split()))
+        self.assertIn("set `<skill-dir>` to the directory that contains `scripts/`", note)
+        self.assertIn("python3 <skill-dir>/scripts/_contract.py doctor", note)
+        self.assertIn("Never guess a script path", note)
+        self.assertNotIn("copied this file", root_text)
+        body = copy.split(gen.NOTE, 1)[1]
+        real = {p.name for p in (ROOT / "scripts").glob("*.py")}
+        # the commands name a script bare (`cut.py`) or as `scripts/_contract.py`; both run <skill-dir>/scripts/NAME.py
+        wanted = (set(re.findall(r"(?<![\w/.-])([A-Za-z_]\w*\.py)\b", body)) & real) | {"_contract.py"}
+        self.assertGreater(len(wanted), 15, "the copy names the scripts it runs")
+
+        def resolve(skill_file, caches):
+            """The note's rule: the plugin root two up, else a directory that contains `scripts/`:
+            beside the file, or a plugin root in the plugin cache."""
+            here = skill_file.parent
+            if (here / ".." / ".." / "scripts").is_dir():
+                return (here / ".." / "..").resolve()
+            for candidate in (here, *caches):
+                if (candidate / "scripts").is_dir():
+                    return candidate
+            return None
+
+        def tree(root, scripts=True, skill=None):
+            if scripts:
+                (root / "scripts").mkdir(parents=True)
+                for name in real:
+                    (root / "scripts" / name).write_text("", encoding="utf-8")
+            if skill:
+                (skill.parent).mkdir(parents=True, exist_ok=True)
+                skill.write_text(copy, encoding="utf-8")
+            return skill
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            intact = tree(tmp / "plugin", skill=tmp / "plugin" / "skills" / "ffmpeg-skill" / "SKILL.md")
+            beside = tree(tmp / "beside" / "ffmpeg-skill", skill=tmp / "beside" / "ffmpeg-skill" / "SKILL.md")
+            lone = tree(tmp / "library", scripts=False, skill=tmp / "library" / "skills" / "ffmpeg-skill" / "SKILL.md")
+            cache = tmp / "cache" / "ffmpeg-skill"
+            tree(cache)
+            cases = {"intact plugin": (intact, [], intact.parents[2]),
+                     "scripts beside the file": (beside, [], beside.parent),
+                     "plugin cache": (lone, [cache], cache),
+                     "nothing anywhere": (lone, [], None)}
+            for label, (skill_file, caches, expected) in cases.items():
+                skill_dir = resolve(skill_file, caches)
+                self.assertEqual(skill_dir and skill_dir.resolve(), expected and expected.resolve(), label)
+                if skill_dir is None:
+                    continue
+                missing = sorted(n for n in wanted if not (skill_dir / "scripts" / n).is_file())
+                self.assertEqual(missing, [], f"{label}: `<skill-dir>/scripts/NAME.py` resolves to nothing")
+        for name, tail in (("README.md", "`npx ffmpeg-skill`: its `SKILL.md` has `scripts/` beside it"),
+                           ("README.ja.md", "`../../scripts/`")):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn(tail, text, name)
+            paragraph = next(p for p in text.split("\n\n") if tail in p)
+            self.assertIn("`skills/ffmpeg-skill/SKILL.md`", paragraph, name)
+
+    def test_changelog_fragments_are_plain_utf8_starting_with_their_heading(self):
+        """#896 review: a fragment saved with a UTF-8 byte-order mark does not start with `###`
+        for the release parser, which filed it under `Changed` instead of `Fixed`."""
+        for path in sorted((ROOT / "changelog.d").glob("*.md")):
+            if path.name == "README.md":
+                continue
+            raw = path.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"{path.name} starts with a byte-order mark")
+            self.assertRegex(raw.decode("utf-8"), r"\A### (Fixed|Added|Changed)\r?\n", path.name)
+
+    def test_requirements_say_plainly_that_no_gpu_vram_or_local_llm_is_needed(self):
+        """#897. "No cloud, no API keys" and "local first" read as "you must run a local LLM", and the
+        GPU entry reads as "a GPU matters". The Requirements section of README.md and README.ja.md
+        says in one place that no model ships, the CPU is the default, `--hw` (or `FFMPEG_SKILL_HW=1`)
+        is the opt-in, with the one exception the contract states (an Apple Silicon build with no
+        `libx264`/`libx265` but a VideoToolbox encoder uses it unasked; review of #897), and the
+        calling agent (cloud or local) is separate; the GPU entry opens with the same answer. The
+        Japanese check compares only what survives translation: GPU, VRAM, LLM, `--hw`."""
+        en = (ROOT / "README.md").read_text(encoding="utf-8")
+        ja = (ROOT / "README.ja.md").read_text(encoding="utf-8")
+
+        def section(text, heading, nxt):
+            return text.split(heading, 1)[1].split(nxt, 1)[0]
+
+        requirements = section(en, "\n## Requirements\n", "\n## ")
+        self.assertIn("No GPU, VRAM or local LLM", requirements)
+        for needle in ("ships no language model", "CPU by default", "`--hw`", "cloud service or a local model",
+                       "`FFMPEG_SKILL_HW=1`", "`FFMPEG_SKILL_ENCODE`", "`hw=1`", "decided per codec",
+                       "no `libx264` (or no `libx265`)", "VideoToolbox", "`--no-hw`"):
+            self.assertIn(needle, requirements)
+        gpu = section(en, "\n### Does it encode on the GPU?\n", "\n## ")
+        self.assertTrue(gpu.lstrip().startswith("No GPU is needed"), gpu[:80])
+        self.assertIn("`FFMPEG_SKILL_HW=1`", gpu.lstrip().split("\n\n", 1)[0])
+        self.assertNotIn("only if you opt in with `--hw` (", requirements, "opt-in is not `--hw` alone")
+        # the claim is as wide as the contract: the same two exceptions to `--hw`-only are stated there
+        contract_doc = " ".join((ROOT / "docs" / "contract.md").read_text(encoding="utf-8").split())
+        self.assertIn("`FFMPEG_SKILL_HW=1` makes the GPU this machine's default", contract_doc)
+        self.assertIn("takes VideoToolbox without `--hw`", contract_doc)
+        # `FFMPEG_SKILL_ENCODE` house settings opt in too, and the VideoToolbox exception is per codec
+        self.assertIn("`hw=0|1`", contract_doc)
+        self.assertIn("no `libx264` (or no `libx265`) but has the matching VideoToolbox encoder", contract_doc)
+        self.assertIn("`FFMPEG_SKILL_ENCODE`", gpu.lstrip().split("\n\n", 1)[0])
+        ja_requirements = section(ja, '<a id="requirements"></a>\n\n## ', "\n## ")
+        for needle in ("GPU", "VRAM", "LLM", "`--hw`", "(#does-it-encode-on-the-gpu)", "`FFMPEG_SKILL_HW=1`",
+                       "`libx264`", "`libx265`", "VideoToolbox", "`--no-hw`", "`FFMPEG_SKILL_ENCODE`", "`hw=1`"):
+            self.assertIn(needle, ja_requirements)
+        ja_gpu = section(ja, '<a id="does-it-encode-on-the-gpu"></a>\n\n### ', "\n## ")
+        self.assertIn("(#requirements)", ja_gpu.split("\n\n", 2)[1])
+        self.assertIn("`FFMPEG_SKILL_HW=1`", ja_gpu.split("\n\n", 2)[1].split("ツールが実際に使う", 1)[0])
+        self.assertIn("`FFMPEG_SKILL_ENCODE`", ja_gpu.split("\n\n", 2)[1].split("ツールが実際に使う", 1)[0])
+        self.assertNotIn("`libx264` も `libx265` も", ja_requirements, "the exception is per codec, not both missing")
+        # the FAQ paragraphs (the whole entry, not only the opener) say the same, per codec
+        self.assertNotIn("no `libx264` and no `libx265`", gpu)
+        self.assertIn("decided per codec", gpu)
+        self.assertIn("no `libx264` (or no `libx265`) but with `h264_videotoolbox` (or `hevc_videotoolbox`)", gpu)
+        self.assertNotIn("`libx264` も `libx265` も", ja_gpu, "the exception is per codec, not both missing")
+        for needle in ("コーデックごとに決まります", "`libx264`（または `libx265`）", "`h264_videotoolbox`（または `hevc_videotoolbox`）"):
+            self.assertIn(needle, ja_gpu)
+        # pacing MP4 delivery/verification requests libx264 directly (not VideoToolbox fallback);
+        # tool names are built here so docs assertions do not skew run_parallel.covering_modules()
+        pacing_src = (SCRIPTS / "_common" / "pacing_edit.py").read_text(encoding="utf-8")
+        self.assertIn('"-c:v", "libx264"', pacing_src)
+        pacing_tools = ("pacing `.mp4`", f"`{'silence'}.py --profile`", f"`{'verify'}.py --profile`")
+        for text in (gpu, requirements):
+            for needle in (*pacing_tools, "request `libx264` directly"):
+                self.assertIn(needle, text)
+        for text in (ja_gpu, ja_requirements):
+            for needle in (*pacing_tools, "`libx264` を直接求めます"):
+                self.assertIn(needle, text)
+        # the GPU opt-in claim is scoped to video encoding: optional speech engines (other than faster-whisper) may use a GPU automatically
+        asr_src = (SCRIPTS / "_common" / "asr.py").read_text(encoding="utf-8")
+        self.assertIn('WhisperModel(model, device="cpu"', asr_src)
+        self.assertIn('cmd = [whisper_exe, wav, "--model", model,', asr_src)
+        self.assertNotIn("; a GPU is used only if you opt in", requirements, "GPU opt-in claim must be scoped to video encoding")
+        self.assertIn("for video encoding, a GPU is used only if you opt in", requirements)
+        for needle in ("openai-whisper", "whisper.cpp", "faster-whisper", "CUDA"):
+            self.assertIn(needle, requirements)
+        self.assertNotIn("動かします。GPU を使うのは", ja_requirements, "GPU opt-in claim must be scoped to video encoding")
+        self.assertIn("映像のエンコードで GPU を使うのは", ja_requirements)
+        for needle in ("openai-whisper", "whisper.cpp", "faster-whisper", "CUDA"):
+            self.assertIn(needle, ja_requirements)
 
     def test_claude_plugin_marketplace_lists_the_plugin(self):
         """Without .claude-plugin/marketplace.json, `claude plugin install` and `claude plugin
@@ -4397,27 +4594,21 @@ sys.exit(fit.main())
         self.assertIn("--no-overlay", (ROOT / ".github" / "scripts" / "revert_proof.py").read_text(encoding="utf-8"))
         self.assertNotIn("revert_proof", (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
 
-    def test_shipped_code_does_not_grow(self):
-        """.github/code-budget.json: the shipped code has a ceiling. A fix that adds a refusal, a
-        reason and a result field is the code the next fix repairs (the file records the numbers
-        that led here), so a change that adds lines removes as many, and the ceiling is lowered
-        when code goes. Counted: non-blank, non-comment lines of scripts/ and mcp/ Python."""
+    def test_code_budget_keeps_the_fix_limits_and_reports_the_size(self):
+        """.github/code-budget.json holds the fix-size limit and the error budget the freeze follows
+        (#632). The shipped-code ceiling it also held was retired on 2026-12-18: raised 77 times in a
+        month, it did not bound growth. The count is reported in the CI job summary instead
+        (.github/scripts/code_size.py), with the same rule: non-blank, non-comment lines."""
         budget = json.loads((ROOT / ".github" / "code-budget.json").read_text(encoding="utf-8"))
-        # the same file holds the fix-size limit and the error budget the freeze follows (#632)
         self.assertIsInstance(budget["feature_freeze"], bool)
         self.assertGreater(budget["fix_max_net_lines"], 0)
         self.assertEqual(set(budget["budget"]) - {"rule", "measured_by"}, {"fix_of_fix_share_max", "median_net_lines_per_fix_max"})
-        lines = 0
-        for base in ("scripts", "mcp"):
-            for path in sorted((ROOT / base).rglob("*.py")):
-                lines += sum(1 for line in path.read_text(encoding="utf-8").splitlines()
-                             if line.strip() and not line.strip().startswith("#"))
-        self.assertLessEqual(
-            lines, budget["max_lines"],
-            f"shipped code is {lines} lines, {lines - budget['max_lines']} over the ceiling in "
-            ".github/code-budget.json: remove as much as this change adds (a refusal in place of a "
-            "new behaviour, a shared helper in place of a copy), or raise the ceiling with the reason "
-            "in the PR body")
+        self.assertNotIn("max_lines", budget, "the ceiling is reported, not enforced: no test reads it")
+        out = subprocess.run([sys.executable, str(ROOT / ".github" / "scripts" / "code_size.py")],
+                             capture_output=True, text=True, check=True).stdout
+        self.assertGreater(int(out), 0)
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("code_size.py --base", ci)
 
     def test_ci_parts_cover_every_test_module_exactly_once(self):
         """CI runs `run_parallel.py --part I/3` on three machines and each passes on its own exit
