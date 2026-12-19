@@ -339,6 +339,75 @@ class ProbeInputPreservationTests(unittest.TestCase):
                 self.assertEqual(source.read_bytes(), original)
 
 
+class OutputProbeRoleTests(unittest.TestCase):
+    """proxy.py read its own output back with probe(output), as an input: the output then counted
+    as a second picture and sound source, and emit() leaves the dropped-track, HDR10 and bit-depth
+    reports out when a run has two (found porting proxy to Rust). A file a tool wrote is probed
+    with role="output"."""
+
+    def test_no_tool_probes_a_file_it_wrote_as_an_input(self):
+        import ast
+        written = {"output", "out", "dst", "final", "result_path"}
+        found = []
+        for path in sorted(SCRIPTS.glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "probe" and node.args):
+                    continue
+                arg = node.args[0]
+                name = arg.id if isinstance(arg, ast.Name) else arg.attr if isinstance(arg, ast.Attribute) else None
+                if name in written and not any(k.arg == "role" for k in node.keywords):
+                    found.append(f"{path.name}:{node.lineno} probe({ast.unparse(arg)})")
+        self.assertEqual(found, [])
+
+    def test_proxy_says_a_second_audio_track_it_leaves_out(self):
+        require_ffmpeg_or_skip("ffmpeg", "ffprobe")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "two.mp4"
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=1",
+                            "-f", "lavfi", "-i", "sine=d=1", "-f", "lavfi", "-i", "sine=f=880:d=1", "-map", "0", "-map", "1",
+                            "-map", "2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                            "-shortest", str(src)], check=True)
+            doc = json.loads(tool("proxy", src, "-o", Path(tmp) / "p.mp4", "--json").stdout)
+            self.assertEqual(doc["status"], "completed")
+            codes = [w["code"] for w in (doc.get("diagnostics") or {}).get("warnings", [])]
+            self.assertIn("audio_tracks_dropped", codes)
+class ProbeReadOnceTests(unittest.TestCase):
+    """fit.py read its input 9 times in one run (once per crop sample, through seek_args()): a
+    file that has not changed is now read by ffprobe once per process, and read again as soon
+    as it is rewritten (a new inode, size or modification time)."""
+
+    @classmethod
+    def setUpClass(cls):
+        require_ffmpeg_or_skip("ffmpeg", "ffprobe")
+
+    def test_an_unchanged_file_is_read_once_and_a_rewritten_one_again(self):
+        sys.path.insert(0, str(SCRIPTS))
+        import _common.probe
+        probe_mod = sys.modules["_common.probe"]
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / "a.mp4"
+            make = lambda seconds: subprocess.run(  # noqa: E731
+                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=s=160x120:d={seconds}", "-pix_fmt", "yuv420p", str(clip)],
+                check=True)
+            make(1)
+            reads = []
+            real = probe_mod.run
+
+            def counting(cmd, *a, **kw):
+                if "-show_chapters" in cmd:
+                    reads.append(cmd[-1])
+                return real(cmd, *a, **kw)
+            with unittest.mock.patch.object(probe_mod, "run", counting):
+                first = probe_mod.probe(str(clip), required=False)
+                again = probe_mod.probe(str(clip), required=False)
+                self.assertEqual(len(reads), 1, reads)
+                self.assertEqual(first, again)
+                make(2)  # the same name, another file
+                changed = probe_mod.probe(str(clip), required=False)
+                self.assertEqual(len(reads), 2, reads)
+                self.assertAlmostEqual(changed["duration"], 2.0, places=1)
+
+
 class ContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -5523,6 +5592,10 @@ sys.exit(fit.main())
         proc = tool("export", self.src, "--preset", "youtube", "--crf", "99", "--json", "-o", self.out("e.mp4"), check=False)
         doc = json.loads(proc.stdout)
         self.assertIn("--crf must be between 0 and 51", doc["error"]["message"])
+        # the preset names the encoder: a prores, dnxhr or vp9 one is not on the x264/x265 scale the message used to name
+        for preset in ("prores", "dnxhr-sq", "vp9-alpha"):
+            proc = tool("export", self.src, "--preset", preset, "--crf", "99", "--json", "--dry-run", "-o", self.out(f"e_{preset}.mov"), check=False)
+            self.assertNotIn("x264", json.loads(proc.stdout)["error"]["message"], preset)
         for name, spec in self.tools.items():
             preset = spec["input_schema"]["properties"].get("preset")
             if preset and name != "export":
@@ -9441,6 +9514,40 @@ class SilentFallbackTests(unittest.TestCase):
         # end to end: a dry run of loudness.py on a file an earlier stage would write
         doc = json.loads(tool("loudness", missing, "-o", self.tmp / "ln.mp4", "--dry-run", "--json").stdout)
         self.assertEqual([s["code"] for s in doc["diagnostics"]["skipped"]], ["measurement_input_pending"])
+
+    def test_cropdetect_and_insert_plan_on_an_input_an_earlier_stage_writes(self):
+        """cropdetect.py --dry-run decoded an input that does not exist yet and failed as kind
+        ffmpeg, and insert.py refused it as "a video, not a still image" (the probe stub has a sound
+        entry), where scenes.py and check.py skip the measurement and record the skip. A real run
+        still refuses the missing file."""
+        for name, args in (("cropdetect", [self.tmp / "not_yet.mp4", "--motion-centre"]),
+                           ("insert", [self.tmp / "not_yet.png", "--duration", "2", "-o", self.tmp / "ins.mp4"])):
+            with self.subTest(tool=name):
+                proc = tool(name, *args, "--dry-run", "--json", check=False)
+                doc = json.loads(proc.stdout)
+                self.assertEqual(doc["status"], "completed", doc.get("error"))
+                if name == "cropdetect":
+                    self.assertEqual([s["code"] for s in doc["diagnostics"]["skipped"]], ["measurement_input_pending"])
+                    self.assertIsNone(doc["crop"])
+                else:
+                    self.assertTrue(any("placeholder" in n for n in doc["notes"]), doc["notes"])
+                real = json.loads(tool(name, *args, "--json", check=False).stdout)
+                self.assertIn("not found", real["error"]["message"])
+
+    def test_an_option_between_two_inputs_does_not_end_the_list(self):
+        """`sync.py a b --json c` refused c as an unrecognized argument while `a --json b c` ran,
+        and join, multicam and probe refused both: argparse ends a positional list at the first
+        option. A tool that takes a list of inputs reads them around its options."""
+        clip = self.media()
+        for name, extra in (("sync", []), ("join", ["-o", self.tmp / "j.mp4", "--overwrite"]),
+                            ("multicam", ["--auto", "1", "-o", self.tmp / "m.mp4", "--overwrite"]), ("probe", [])):
+            for order in ([clip, clip, "--json", clip], [clip, "--json", clip, clip]):
+                with self.subTest(tool=name, order=order.index("--json")):
+                    proc = tool(name, *order, *extra, "--dry-run", check=False)
+                    self.assertEqual(proc.returncode, 0, proc.stderr[-300:])
+                    doc = json.loads(proc.stdout)
+                    if name == "probe":
+                        self.assertEqual(len(doc), 3)
 
     def test_an_unreadable_encoder_list_is_named_not_taken_for_a_missing_encoder(self):
         """ffmpeg_encoders()/ffmpeg_bsfs() turned a list that could not be read into an empty set,
@@ -13523,8 +13630,7 @@ class FlagValueTests(unittest.TestCase):
         for label, name, argv in (("--timeout 0", "cut", cut + ["--timeout", "0", "-o", "edge.mp4"]),
                                   ("caption --gap 0", "caption", [clip, "--text", "cues.txt", "--gap", "0", "-o", "edge.mp4"]),
                                   ("graphics --from 0", "graphics", [clip, "--template", "countdown", "--from", "0", "-o", "edge.mp4"]),
-                                  ("loudness -I -5 --tp 0 --lra 1", "loudness", [clip, "-I=-5", "--tp", "0", "--lra", "1", "-o", "edge.mp4"]),
-                                  ("fit --aspect 0:9", "fit", [clip, "--aspect", "0:9", "--width", "64", "-o", "edge.mp4"])):
+                                  ("loudness -I -5 --tp 0 --lra 1", "loudness", [clip, "-I=-5", "--tp", "0", "--lra", "1", "-o", "edge.mp4"])):
             with self.subTest(label):
                 doc = json.loads(tool(name, *argv, "--dry-run", "--json", cwd=self.work).stdout)
                 self.assertEqual(doc["status"], "completed", label)
@@ -13581,6 +13687,58 @@ class FlagValueTests(unittest.TestCase):
                                   "--json", env=env).stdout)
             self.assertEqual([(x["code"], x["value"], x["timeout"]) for x in doc["diagnostics"]["warnings"]],
                              [("timeout_env_invalid", value, 0.0)])
+
+    def test_a_value_that_ended_in_a_traceback_is_refused_as_an_input(self):
+        """Values found while porting the tools (and their siblings from a sweep of every option)
+        that ended in a Python traceback with nothing on stdout: an infinite frame count from a
+        time of 1e308 s, past where a float holds a millisecond (loop, pad, caption --offset), an empty --offset, a rate no timeline states
+        (fit --fps 0.0001), a --fps that rounds to no whole frame (caption's SMPTE count), a digit
+        int() cannot read ('²'), a 0:N aspect divided by, --speed 1 over a clip of no length, and an
+        insert of 0.000 s that wrote a file with no stream. Each is a kind input refusal now."""
+        clip, still = str(self.clip), str(self.still)
+        (self.work / "path.json").write_text(json.dumps({"width": 50, "height": 90, "points": [{"t": 0, "x": 0, "y": 0}]}), encoding="utf-8")
+        cases = [
+            ("loop --crossfade 1e308", "loop", [clip, "--times", "2", "--crossfade", "1e308", "--dry-run"], ("--crossfade", "held to the millisecond")),
+            ("pad --start 1e308", "pad", [clip, "--end", "0.5", "--start", "1e308", "--dry-run"], ("--start", "held to the millisecond")),
+            ("caption --offset 1e308", "caption", [clip, "--text", "cues.txt", "--offset", "1e308", "--dry-run"], ("--offset", "held to the millisecond")),
+            ("caption --offset ''", "caption", [clip, "--text", "cues.txt", "--offset=", "--dry-run"], ("--offset", "is empty")),  # refused by apply_common since #931
+            ("fit --fps 0.0001", "fit", [clip, "--width", "80", "--fps", "0.0001", "--dry-run"], ("--fps 0.0001 is outside",)),
+            ("join --allow-silent ²", "join", [clip, "media/a.mp4", "--allow-silent", "\u00b2", "-o", "j.mp4", "--dry-run"], ("--allow-silent",)),
+            ("fit --aspect 0:9 --crop-path", "fit", [clip, "--aspect", "0:9", "--fit", "crop", "--crop-path", "path.json", "-o", "f.mp4", "--dry-run"],
+             ("bad aspect '0:9'",)),  # decision.whole_numbers refuses it since #931
+            ("speedramp --speed 1, no length", "speedramp", ["pending.mp4", "--speed", "1", "--dry-run"], ("--speed 1", "no span")),
+            ("insert --duration 0.0001", "insert", [still, "--duration", "0.0001", "-o", "ins.mp4"], ("--duration 0.0001", "no frame")),
+        ]
+        for label, name, argv, expect in cases:
+            with self.subTest(label):
+                self.refused(label, name, argv, expect, wrote=("ins.mp4",))
+        # caption counts a SMPTE range at the whole rate: 0.4 fps rounds to none, and it divided by it
+        proc = tool("caption", clip, "--text", "cues.txt", "--fps", "0.4", "-o", "c.mp4", "--dry-run", "--json", check=False, cwd=self.work)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["status"], "completed")
+        # the same digit in the house encoder settings
+        env = dict(os.environ, FFMPEG_SKILL_ENCODE="quality=\u00b2")
+        proc = tool("cut", clip, "--start", "0", "--end", "1", "-o", "c.mp4", "--dry-run", "--json", check=False, env=env, cwd=self.work)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["error"].get("reason"), "encode_policy")
+
+    def test_an_exception_no_tool_caught_ends_in_a_failure_document(self):
+        """The shared end of the class above: whatever a tool still does not catch is printed as a
+        failure document, kind internal (code INTERNAL_ERROR), exit 1, with the traceback kept on
+        stderr and the files the run wrote and left named, instead of a traceback and empty stdout."""
+        left = self.work / "left.txt"
+        left.unlink(missing_ok=True)
+        code = ("import argparse, sys; sys.path.insert(0, sys.argv[1]); from _common import STATE, add_common, apply_common\n"
+                "ap = argparse.ArgumentParser(); add_common(ap); apply_common(ap.parse_args(['--json']))\n"
+                "open(sys.argv[2], 'w').write('x'); STATE.written.add(sys.argv[2]); 1 / 0\n")
+        proc = sh(sys.executable, "-c", code, SCRIPTS, left, check=False)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Traceback (most recent call last)", proc.stderr)
+        doc = json.loads(proc.stdout)
+        self.assertEqual((doc["status"], doc["error"]["kind"], doc["error"]["code"]), ("failed", "internal", "INTERNAL_ERROR"))
+        self.assertIn("ZeroDivisionError", doc["error"]["message"])
+        self.assertIn(f"left on disk: {left}", doc["error"]["message"])
+        self.assertIn("internal", json.loads(tool("_contract", "--json", "--static").stdout)["json_output"]["error_kinds"])
 
     def test_a_flag_the_chosen_mode_does_not_read_is_refused(self):
         clip, wav = str(self.clip), str(self.wav)

@@ -368,7 +368,7 @@ npx ffmpeg-skill contract --json --tool cut # `tools` の下の 1 ツール分�
 
 ツールの一覧の隣に、文書はトップレベルの `deprecated` の一覧を持ちます（1.10 から）。次のメジャーで消すもの、いつからか、代わりのもの、それがどの面にあるか。3.0.0 では空です。2.x の 2 つの項目、Python 3.9 と FFmpeg 5.x は、2.0 で消したものと一緒に `removed` に移り、`docs/contract.md` の「What 2.0 changed」と「What 3.0 changed」はそこから書かれています。
 
-`contract_version`（2.0）はスキルのバージョンとは別なので、使う側は形を固定し、出どころとしてバージョンを読めます。文書はほかに、呼び出しの対応（構造化された引数 → argv）、成功と失敗の JSON の形（`{"status": "failed", "error": {"kind": "input | ffmpeg | output | missing_tool | timeout | verification | interrupted", "message": …}}`。断るときは安定したコードの `error.reason`、たとえば `output_exists` や `plan_inputs_changed` と、その裏付けの事実の `error.details` を足します。実行が自分で決めた警告、代替、飛ばした手順は `diagnostics` にあります）、そしてどのツールもシェルを動かさず、名指ししたスクリプト、`ffmpeg`、`ffprobe` 以外は実行しないことを記述します。フィールドごとの説明: [docs/contract.md](docs/contract.md)。
+`contract_version`（2.0）はスキルのバージョンとは別なので、使う側は形を固定し、出どころとしてバージョンを読めます。文書はほかに、呼び出しの対応（構造化された引数 → argv）、成功と失敗の JSON の形（`{"status": "failed", "error": {"kind": "input | ffmpeg | output | missing_tool | timeout | verification | interrupted | internal", "message": …}}`。断るときは安定したコードの `error.reason`、たとえば `output_exists` や `plan_inputs_changed` と、その裏付けの事実の `error.details` を足します。実行が自分で決めた警告、代替、飛ばした手順は `diagnostics` にあります）、そしてどのツールもシェルを動かさず、名指ししたスクリプト、`ffmpeg`、`ffprobe` 以外は実行しないことを記述します。フィールドごとの説明: [docs/contract.md](docs/contract.md)。
 
 <a id="mcp"></a>
 
@@ -500,6 +500,24 @@ npx ffmpeg-skill doctor --usage  # counts from the local usage record, when FFMP
 - `sync.py` と `multicam.py` は 2 つの収録のずれを音声の相互相関で見つけます。それを測る ffmpeg のフィルターはありません。
 
 ツールが実行したと記録するコマンドはすべて、その `--json` の `commands` にあります（`batch.py` は手順のコマンドを並べず、測定のパスはツールが記録したところだけに並びます）。シェルの引用つきなので、貼り付けてもう一度実行できます。ただし、ツールが実行のために書いて終わるときに消したファイル（concat のリスト、ffmetadata のファイル、drawtext の文字のファイル、2 パスのログ、段の中間ファイルなど）を名指しする行は除きます。書き出すツールの `--dry-run` は、出力を書かずにコマンドを表示します（測定を動かすドライランもあり、`verify.py` は `--dry-run` を無視します。下を参照）。100 件のプロンプトによるエージェントの評価（1.17.0、[実際の映像でのテスト](#tested-on-real-footage)）では、エージェントは生の ffmpeg を一度も呼ばず、偽りの成功も報告しませんでした。
+
+<a id="are-the-41-tools-fixed-commands"></a>
+
+### 41 個のツールは決まったコマンドですか？
+
+いいえ。どのツールも型の決まったフラグ（時間、サイズ、`--codec`、`--quality`、プラットフォーム、字幕のスタイル）を受け取り、そのフラグと入力を調べた結果（サイズ、フレームレート、色のタグ、音声のレイアウト）から ffmpeg のコマンドを組みます。そのため、同じフラグでもクリップが違えばコマンドが違うことがあります。どのツールをどのフラグで使うかは、依頼ごとにエージェントが選びます。生の ffmpeg の引数は受け付けません（[上](#can-i-pass-raw-ffmpeg-arguments-or-a-filter_complex) を参照）。
+
+<a id="can-i-run-the-same-edit-on-the-next-clip"></a>
+
+### 同じ編集を次のクリップにもかけられますか？
+
+はい。実行したものを残しておき、入力だけを変えます。ツールが自分で、使い回せるプリセットを保存することはありません。
+
+- **ツール 1 つ:** 同じフラグで、新しい入力に対してもう一度実行します。そのクリップに合わせてコマンドを組み直すので、サイズ、フレームレート、音声のレイアウトが違っても扱えます。
+- **編集全体:** その `project.json` を残してクリップのパスを変え、`render.py` を実行します（先に `--dry-run` で予定のコマンドを読めます）。
+- **フォルダーのクリップ:** `batch.py` が手順のレシピかプロジェクトを、キャッシュつきですべてのファイルにかけます。
+- **コマンドそのもの:** `--dry-run` が表示し、`--json` が `commands` に並べます（例外は上のとおり）。最初のクリップのサイズ、フレームレート、長さに合わせて組んだものなので、別のクリップに貼り付けると、ツールを実行し直せば起きない間違いが起きることがあります。
+- **`--plan FILE`** はドライランを後のために保存しますが、入力に結びついています。入力の指紋が変わると `render.py FILE` は断ります。同じファイルに同じ編集を後でかけるためのもので、次のクリップのためのものではありません。
 
 <a id="what-does-verified-check-and-what-can-it-not-tell-me"></a>
 

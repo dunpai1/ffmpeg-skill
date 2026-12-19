@@ -6,6 +6,174 @@
 
 (nothing yet)
 
+## 4.40.43
+
+_Automated release: version and notes generated from pull requests merged since 4.40.42._
+
+### Fixed
+
+- A refusal under `--json` names an option once, as typed: `straighten.py --degrees nan` said `--degrees/--degrees`.
+- Range checks the shared step already made, which no caller could reach, are gone from 17 tools, and `stabilize.py --shakiness`/`--smoothing` and `audio.py --duck-threshold`/`--duck-attack`/`--duck-release` state their range in the help, so an out-of-range value of each is refused by that one step with one message.
+- A dry run's `would write` line no longer prints the unmeasured `0.000s, 0x0, None` of a file it did not write (22 tools).
+- `export.py --crf` out of range no longer names the x264/x265 scale for a ProRes, DNxHR or VP9 preset.
+- JSON files the tools write (`multicam.py`/`render.py --write-project`, a PNG sequence's `manifest.json`, `doctor --json`) keep a non-ASCII name as typed, as the result document does, instead of `\u` escapes.
+- Planned commands no longer write a value of `-0` (`color.py --correct`, `sync.py --replace-audio`, `audio.py --duck-amount 0`), and `loudness.py` no longer prints an `--end` not given as `None s`.
+- fix: messages and numbers say what was typed and measured (#933)
+
+## 4.40.42
+
+_Automated release: version and notes generated from pull requests merged since 4.40.41._
+
+### Fixed
+
+- An exception a tool does not catch in its main thread no longer ends the run with a traceback and
+  nothing on stdout: it is printed as a failure document, `kind: internal` (`code: INTERNAL_ERROR`,
+  exit 1), with the traceback kept on stderr and the files the run left on disk named.
+- Values that crashed are refused with `kind: input`: a time flag past 9007199254740 s, where a time is no longer held
+  to the millisecond (`loop
+  --crossfade 1e308`, `pad --start`, `overlay`/`graphics --end`, `caption --offset`), a `--fps` below 0.0005 (`fit --fps 0.0001`), a non-ASCII digit in `join
+  --allow-silent` and `FFMPEG_SKILL_ENCODE=quality=`,
+  `speedramp --speed 1` over a clip of no length, `insert --duration` under a millisecond, and a
+  still A-roll in `broll.py`. `caption --fps` under 0.5 no longer divides by zero.
+- `audio.py --limit --limit-mode true-peak` without `--limit-ceiling` runs its second pass when the
+  first overshoots 0 dBTP, instead of failing with a traceback and leaving the first pass's file.
+- An output written with no stream at all is `kind: output` before the tool reads its probe.
+- fix: a tool ends in a failure document, not a traceback (#932)
+
+## 4.40.41
+
+_Automated release: version and notes generated from pull requests merged since 4.40.40._
+
+### Fixed
+
+- An option given an empty value (`--end ""`, an unset shell variable) is refused instead of read as left out, on every tool; an option whose help says what empty means (`metadata.py --title ""` clears the tag) keeps it.
+- A negative time is refused by every tool that reads a time or a length (`look.py --at -1` wrote a frame stamped `-1:59:59.000`; `graphics.py` and `overlay.py --start/--end -1` were planned); `caption.py --offset` and a `cut.py --remove` range still take one.
+- 0 is refused where it meant nothing: `insert.py --width/--height`, `join.py --width/--height/--sample-rate`, `multicam.py --auto/--max-offset/--analyze-seconds/--width/--height`, `grid.py --font-size`, `sync.py --drift-window`.
+- `look.py --tiles`, `fit.py --aspect`, `overlay.py --position` and `check.py --expect-changed`'s rectangle read plain whole numbers (`1_0x1` was a 10x1 sheet, `+16:9` an aspect), and `fit.py --aspect 0:9` is refused (it gave `--width 200` a 200x200 frame).
+- `fit.py --rect` refuses another option whose value is the word `crop` (only `--fit crop` goes with it); `speedramp.py --speed --end 0.00001` is refused as a span that holds no frame, not as an unreadable `0.0-1e-05:2`.
+- `sync.py`, `join.py`, `multicam.py`, `grid.py`, `probe.py` and `verify.py` read their inputs around an option placed between them (`sync.py a b --json c` refused `c`).
+- `cropdetect.py --dry-run` and `insert.py --dry-run` plan on an input an earlier stage writes, as `scenes.py` does, instead of failing in ffmpeg or calling it a video.
+- fix: refuse values a tool cannot use instead of reading them as not given (#931)
+
+## 4.40.40
+
+_Automated release: version and notes generated from pull requests merged since 4.40.39._
+
+### Changed
+
+- README FAQ: two entries say that the 41 tools are not fixed commands (each takes typed flags and builds its ffmpeg command from them and from a probe of the input), and how to run the same edit on the next clip (rerun the tool, keep the `project.json`, `batch.py`), with what a pasted command line and a `--plan` file can and cannot do there (#929).
+- docs(readme): say the tools are not fixed commands, and how to rerun an edit on the next clip (#930)
+
+Closes: #929
+
+## 4.40.39
+
+_Automated release: version and notes generated from pull requests merged since 4.40.38._
+
+### Changed
+
+- `render.py`: a template render with `graphics` (any of the nine templates) now renders in one encode (`render_path: fused`) instead of falling back to the staged path. A 4.87 s 1080p reel with a title, a lower third, a progress bar, a text layer and loudness took 22.4 s instead of 43.0 s (one video encode instead of six). `graphics_stage` now names a template whose plan was refused.
+- Read graphics templates into the one-pass render (#928)
+
+## 4.40.38
+
+_Automated release: version and notes generated from pull requests merged since 4.40.37._
+
+### Fixed
+
+- `proxy.py` says what its output lost again: it read its own output back as an input, so the output counted as a second picture and sound source, and the `audio_tracks_dropped` warning (a second audio track left out), the lost-HDR10 report and the 10-bit-to-8-bit note never appeared for a proxy. `cut.py`'s stream-copy check reads the segment it wrote as an output too.
+- fix(proxy): read its own output as an output, so its reports fire (#927)
+
+## 4.40.37
+
+_Automated release: version and notes generated from pull requests merged since 4.40.36._
+
+### Changed
+
+- `render.py`: a template render whose captions draw emoji from PNG assets now renders in one encode (`render_path: fused`) instead of falling back to the staged path (`captions_not_one_picture_chain`). The emoji land on the same pixels as in the staged render.
+- Read captions with emoji PNGs into the one-pass render (#925)
+
+## 4.40.36
+
+_Automated release: version and notes generated from pull requests merged since 4.40.35._
+
+### Changed
+
+- A tool reads an unchanged file with ffprobe once per run instead of once per question: `fit.py --aspect 9:16 --fit crop` read its input 9 times (once per crop sample) and now reads it once, 30 ffmpeg/ffprobe calls down to 20 and 3.76 s down to 2.95 s on a 3 s 720p clip. A file that is rewritten during the run (a new inode, size or modification time) is read again.
+- Read an unchanged file with ffprobe once per run (#926)
+
+## 4.40.35
+
+_Automated release: version and notes generated from pull requests merged since 4.40.34._
+
+### Changed
+
+- `caption.py`, `graphics.py` and `overlay.py` copy AAC sound into an MP4, MOV or MKV output instead of encoding it again, since they draw on the picture and leave the sound alone. A render no longer adds one AAC generation per drawing stage (seven at 192k measured 6.4 dB more noise than one). Other codecs are encoded to AAC as before.
+- Copy AAC sound in the stages that only draw on the picture (#913)
+
+## 4.40.34
+
+_Automated release: version and notes generated from pull requests merged since 4.40.33._
+
+### Fixed
+
+- `batch.py`: a recipe step writes only inside the batch. Only the step's script name was
+  checked, so a recipe someone else wrote could point a side file or an output (`--edl`,
+  `--timemap`, `--write-srt`, `--plan`, `-o`) at `../` or an absolute path and write or replace a
+  file anywhere the user can write. Such a path is now refused before anything is written, dry
+  runs included (`kind: input`, `error.reason: output_outside_batch`): a step writes under the
+  input folder, the output directory, the work directory or the system temp directory, symlinks
+  followed. A nested `batch.py` step stays inside the inner batch and the outer one, and the audit
+  record of a plan `render.py` refuses is not written beside a plan outside them. A side file
+  named `-` is checked as the file of that name in the working directory, which is what gets
+  written (under `FFMPEG_SKILL_ROOTS` too), and so is a `--work` or `--cache` directory named
+  like a stream (`pipe:w`) for `batch.py` and `render.py`. Only `-`, the null device and `pipe:` with
+  a number are streams to the directory guards; `pipe:x.json` is a file. A written path with `..`
+  is held to the allowed directories at each point before a `..` and in its lexical form too, so
+  `link/../x` and `missing/../../x` cannot create a directory, a lock or a log outside them; with
+  `FFMPEG_SKILL_ROOTS` set, an output given as `../x` from a working directory outside the roots
+  is refused even where it ends inside them (give it as an absolute path). The folder an output's
+  name is in is held to them as well: a name that was a link outside them pointing in had its
+  lock and staging file made beside it, and was replaced by the written file there. A recipe's `suffix` and `ext` are parts of the
+  delivered file's name and are refused with a path separator: `"suffix": "/../../x"` had the
+  result delivered outside `output_dir`. A recipe that wrote a side file elsewhere on purpose
+  names a path under `output_dir` instead (GHSA-vp73-3mwv-x47j, reported by kasparovabi).
+- fix(batch): a recipe step writes only inside the batch (#924)
+
+## 4.40.33
+
+_Automated release: version and notes generated from pull requests merged since 4.40.32._
+
+### Changed
+
+- `render.py`: a template render with image, logo or text `overlays` now renders in one encode (`render_path: fused`) instead of falling back to the staged path. A 7.85 s 1080p reel with captions, loudness, a logo and a text layer took 22.6 s instead of 41.9 s (one video encode instead of five). A video or keyed layer still renders staged (`overlays_stage`).
+- Read still and text overlays into the one-pass render (#922)
+
+## 4.40.32
+
+_Automated release: version and notes generated from pull requests merged since 4.40.31._
+
+- ci: move the three codeql-action steps to 4.39.7 together (#923)
+- chore(deps): bump softprops/action-gh-release from 3.0.5 to 3.0.6 (#918)
+
+## 4.40.31
+
+_Automated release: version and notes generated from pull requests merged since 4.40.30._
+
+### Changed
+
+- Code: `atempo_chain` (a copy each in `fit.py` and `speedramp.py`) and `even` (one each in `insert.py`, `proxy.py` and `sequence.py`) now live once in `_common/decision.py`. No behaviour changes; shipped code is 22 lines shorter.
+- Keep atempo_chain and even once, in decision.py (#916)
+
+## 4.40.30
+
+_Automated release: version and notes generated from pull requests merged since 4.40.29._
+
+### Fixed
+
+- `overlay.py --video` says when the layer has sound that the output leaves out (`audio_tracks_dropped`), and names `audio.py --replace` or `--music` to put it in. Before, the run completed with nothing in the result. `grid.py` without `--pad` adds a note when it cuts the longer cells at the shortest clip's length, naming `--pad`. Both were logged as `silent_wrong_result` in `docs/stumbles.jsonl`.
+- Say when overlay --video drops the layer's sound and grid cuts a cell (#921)
+
 ## 4.40.29
 
 _Automated release: version and notes generated from pull requests merged since 4.40.28._

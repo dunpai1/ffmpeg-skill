@@ -1625,6 +1625,43 @@ class OrchestrationTests(MediaFixtures):
                                  "--dry-run", "--json").stdout)
         self.assertEqual(set(re.findall(r"-preset (\w+)", " ".join(pack["commands"]))), {"medium"})
 
+    def test_a_stage_that_leaves_the_sound_alone_copies_aac(self):
+        """caption, graphics and overlay draw on the picture only: AAC sound is copied into an
+        MP4/MOV/MKV (each AAC re-encode is one more lossy generation), and any other codec is
+        encoded to AAC as before."""
+        pcm = OUT / "keep_audio_pcm.mov"
+        sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", self.src, "-t", "2", "-c:v", "copy",
+           "-c:a", "pcm_s16le", pcm)
+        cues = OUT / "keep_audio_cues.txt"
+        cues.write_text("0:00-0:01 hi\n", encoding="utf-8")
+        calls = {"caption.py": ["--text", cues], "graphics.py": ["--template", "title", "--title", "Hi"],
+                 "overlay.py": ["--text", "hi"]}
+        for tool, extra in calls.items():
+            for src, want in ((self.src, "-c:a copy"), (pcm, "-c:a aac")):
+                with self.subTest(tool=tool, src=Path(src).name):
+                    doc = json.loads(script(tool, src, *extra, "-o", OUT / f"keep_audio_{Path(tool).stem}.mp4",
+                                            "--dry-run", "--json").stdout)
+                    enc = [c for c in doc["commands"] if " -c:v " in c]
+                    self.assertTrue(enc and want in enc[-1], enc)
+
+    def test_a_dropped_layer_sound_and_a_cut_grid_cell_are_said(self):
+        """docs/stumbles.jsonl: overlay --video drew the layer and left its sound out, and grid stopped
+        at the shortest cell, both with status ok and nothing in the result. The layer's sound is now
+        named (audio_tracks_dropped, with the call that puts it in), and the cut is a note naming --pad."""
+        layer = OUT / "said_layer.mp4"
+        sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", self.src, "-t", "1", "-c:v", "libx264",
+           "-preset", "ultrafast", "-c:a", "aac", layer)
+        doc = json.loads(script("overlay.py", self.src, "--video", layer, "--scale", "100", "-o", OUT / "said_pip.mp4",
+                                "--dry-run", "--json").stdout)
+        said = [w for w in (doc.get("diagnostics") or {}).get("warnings", []) if w["code"] == "audio_tracks_dropped"]
+        self.assertTrue(said and "--replace" in said[0]["message"] and said[0]["dropped"] == 1, doc.get("diagnostics"))
+        grid = json.loads(script("grid.py", self.src, layer, "--cols", "2", "--rows", "1", "-o", OUT / "said_grid.mp4",
+                                 "--dry-run", "--json").stdout)
+        self.assertTrue(any("--pad" in n and "shortest" in n for n in grid.get("notes", [])), grid.get("notes"))
+        padded = json.loads(script("grid.py", self.src, layer, "--cols", "2", "--rows", "1", "--pad", "-o",
+                                   OUT / "said_grid.mp4", "--dry-run", "--json").stdout)
+        self.assertFalse(any("shortest" in n for n in padded.get("notes", [])), padded.get("notes"))
+
     def test_render_clip_cuts_before_a_join_use_the_intermediate_preset(self):
         """Without an encoding export, two or more clips still meet join.py, which re-encodes each
         of them (render never joins with --copy): the clip cuts are intermediates and run at
@@ -2365,6 +2402,130 @@ class OrchestrationTests(MediaFixtures):
             self.assertIn("scripts/", proc.stderr)
             self.assertFalse(marker.exists(), f"step {step} must not have executed")
 
+    def test_a_batch_recipe_step_writes_only_inside_the_batch(self):
+        """GHSA-vp73-3mwv-x47j: only a step's script name was checked, so a recipe someone else
+        wrote could point a side file (--edl, --timemap, --plan, -o) at ../ or an absolute path
+        and write or replace a file anywhere the user can write. A step now writes inside the
+        input folder, the output directory or the work directory, symlinks followed; a side file
+        beside its source still works. The tools' temp directory is one of its own here, so the
+        paths are outside it wherever OUT is."""
+        base = OUT / "batch_writes"
+        shutil.rmtree(base, ignore_errors=True)
+        folder, tmp, away = base / "top" / "in", base / "tmp", base / "top" / "away"
+        for d in (folder, tmp, away):
+            d.mkdir(parents=True)
+        shutil.copy(self.src, folder / "a.mp4")
+        env = dict(os.environ, TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp))
+        recipe = base / "batch.json"
+
+        def run(step, **kw):
+            recipe.write_text(json.dumps({"glob": "*.mp4", "steps": [step]}), encoding="utf-8")
+            return sh(sys.executable, SCRIPTS / "batch.py", folder, "--recipe", recipe, "--fast", "--force", "--json",
+                      env=env, cwd=kw.pop("cwd", folder), **kw)
+
+        outside = base / "top" / "outside.edl"
+        steps = [["silence.py", "{in}", "--edl", "../outside.edl", "-o", "{out}"],
+                 ["silence.py", "{in}", "--edl", str(outside), "-o", "{out}"],
+                 ["silence.py", "{in}", "--timemap", str(outside.with_suffix(".json")), "-o", "{out}"],
+                 ["cut.py", "{in}", "--start", "0", "--end", "1", "-o", str(outside.with_suffix(".mp4"))]]
+        try:  # an account without symlink rights cannot make one: that case is skipped there
+            os.symlink(away, folder / "link")
+        except (OSError, AttributeError):
+            pass
+        else:
+            steps.append(["silence.py", "{in}", "--edl", "link/outside.edl", "-o", "{out}"])
+        for step in steps:
+            row = json.loads(run(step, expect_fail=True).stdout)["results"][0]
+            self.assertEqual((row["error"].get("kind"), row["error"].get("reason")), ("input", "output_outside_batch"), step)
+            self.assertEqual([p.name for p in (base / "top").iterdir() if p.is_file()] + [p.name for p in away.iterdir()], [], step)
+        if (folder / "link").is_symlink():
+            # an output whose name is a link outside the batch, pointing in (CodeRabbit on #924): the
+            # lock, the staging file and the rename go beside the name, so the link was replaced by
+            # the written file where it stands; the folder the name is in is held to the batch too
+            (folder / "kept.mp4").write_bytes(b"kept")
+            (away / "note.edl").symlink_to(folder / "kept.edl")
+            (away / "cut.mp4").symlink_to(folder / "kept.mp4")
+            for step in (["silence.py", "{in}", "--edl", str(away / "note.edl"), "--overwrite", "-o", "{out}"],
+                         ["cut.py", "{in}", "--start", "0", "--end", "1", "--overwrite", "-o", str(away / "cut.mp4")]):
+                row = json.loads(run(step, expect_fail=True).stdout)["results"][0]
+                self.assertEqual(row["error"].get("reason"), "output_outside_batch", step)
+                self.assertEqual(sorted((p.name, p.is_symlink()) for p in away.iterdir()), [("cut.mp4", True), ("note.edl", True)], step)
+            self.assertEqual((folder / "kept.mp4").read_bytes(), b"kept")
+            for name in ("note.edl", "cut.mp4"):
+                (away / name).unlink()
+            (folder / "kept.mp4").unlink()
+        # a nested batch keeps the outer batch's directories: its own input folder is not one of them
+        shutil.copy(self.src, away / "b.mp4")
+        inner = base / "inner.json"
+        inner.write_text(json.dumps({"glob": "*.mp4", "output_dir": str(folder / "out" / "inner"),
+                                     "steps": [["silence.py", "{in}", "--edl", "{in}.edl", "-o", "{out}"]]}), encoding="utf-8")
+        run(["batch.py", str(away), "--recipe", str(inner)], expect_fail=True)
+        # a plan render.py refuses is recorded beside the plan, which a step may name anywhere
+        (away / "plan.json").write_text(json.dumps({"plan_version": 999}), encoding="utf-8")
+        run(["render.py", str(away / "plan.json")], expect_fail=True)
+        self.assertEqual(sorted(p.name for p in away.iterdir()), ["b.mp4", "plan.json"])
+        # a nested batch's step stays inside the inner batch too, not anywhere in the outer one
+        (folder / "sub").mkdir()
+        shutil.copy(self.src, folder / "sub" / "c.mp4")
+        inner.write_text(json.dumps({"glob": "*.mp4", "steps": [["silence.py", "{in}", "--list", "--edl", str(folder / "stray.edl")]]}),
+                         encoding="utf-8")
+        run(["batch.py", str(folder / "sub"), "--recipe", str(inner)], expect_fail=True)
+        self.assertFalse((folder / "stray.edl").exists())
+        if os.pathsep == ":":  # a work directory named like a stream (pipe:w) is a directory in the working directory
+            inner.write_text(json.dumps({"glob": "*.mp4", "steps": [["silence.py", "{in}", "--list"]]}), encoding="utf-8")
+            run(["batch.py", str(folder / "sub"), "--recipe", str(inner), "--work", "pipe:w"], cwd=away, expect_fail=True)
+            self.assertEqual(sorted(p.name for p in away.iterdir()), ["b.mp4", "plan.json"])
+            # what stands before a ".." is created on the way, and a side file named like a stream is a file
+            run(["batch.py", str(folder / "sub"), "--recipe", str(inner), "--work", str(away / "new" / ".." / ".." / "in" / "sub" / "w")],
+                expect_fail=True)
+            run(["silence.py", "{in}", "--timemap", "pipe:x.json", "-o", "{out}"], cwd=away, expect_fail=True)
+            self.assertEqual(sorted(p.name for p in away.iterdir()), ["b.mp4", "plan.json"])
+            if (folder / "link").is_symlink():  # ".." after a symlink leaves through the link's target, not its name
+                run(["batch.py", str(folder / "sub"), "--recipe", str(inner), "--work", "link/../made"], expect_fail=True)
+                self.assertFalse((base / "top" / "made").exists())
+        # a side file named "-" is a file of that name in the working directory, not stdout
+        row = json.loads(run(["silence.py", "{in}", "--list", "--edl", "-"], cwd=away, expect_fail=True).stdout)["results"][0]
+        self.assertEqual(row["error"].get("reason"), "output_outside_batch")
+        self.assertFalse((away / "-").exists())
+        # "suffix" and "ext" are parts of the delivered name: a separator in one named another directory
+        for key, value in (("suffix", "/../../../escaped"), ("ext", "mp4/../../../escaped.mp4")):
+            (folder / "out" / "a").mkdir(parents=True, exist_ok=True)
+            recipe.write_text(json.dumps({"glob": "*.mp4", key: value, "steps": [
+                ["cut.py", "{in}", "--start", "0", "--end", "1", "-o", "{out}"], ["silence.py", "{in}", "--list"]]}), encoding="utf-8")
+            proc = sh(sys.executable, SCRIPTS / "batch.py", folder, "--recipe", recipe, "--fast", "--force", env=env, cwd=folder, expect_fail=True)
+            self.assertIn("path separator", proc.stderr, key)
+            self.assertEqual([p.name for p in (base / "top").iterdir() if p.is_file()], [], key)
+        run(["silence.py", "{in}", "--edl", "{in}.edl", "-o", "{out}"])
+        self.assertTrue((folder / "a.mp4.edl").is_file())
+        if os.pathsep == ":":  # a directory name that holds the list separator is still one directory
+            folder = base / "top" / "in:two"
+            folder.mkdir()
+            shutil.copy(self.src, folder / "a.mp4")
+            run(["silence.py", "{in}", "--edl", "{in}.edl", "-o", "{out}"])
+
+    def test_an_audit_log_named_through_a_symlink_is_not_written_outside_the_roots(self):
+        """#924 review: render.py checked --audit-log link/../audit.jsonl where it resolves through
+        the link (inside FFMPEG_SKILL_ROOTS) and wrote it at the lexical path, outside them. A
+        written path with ".." is now held to the roots in both readings."""
+        base = OUT / "audit_link"
+        shutil.rmtree(base, ignore_errors=True)
+        safe, outside = base / "safe", base / "outside"
+        (safe / "deep").mkdir(parents=True)
+        outside.mkdir()
+        try:
+            os.symlink(safe / "deep", outside / "link")
+        except (OSError, AttributeError):
+            self.skipTest("no symlink rights")
+        (safe / "plan.json").write_text(json.dumps({"plan_version": 999}), encoding="utf-8")
+        tmp = base / "tmp"
+        tmp.mkdir()
+        env = dict(os.environ, FFMPEG_SKILL_ROOTS=str(safe), TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp))
+        proc = sh(sys.executable, SCRIPTS / "render.py", safe / "plan.json", "--audit-log", "link/../audit.jsonl", "--json",
+                  env=env, cwd=outside, expect_fail=True)
+        self.assertEqual(json.loads(proc.stdout)["error"].get("reason"), "path_outside_roots")
+        self.assertEqual([p.name for p in outside.iterdir()], ["link"])
+        self.assertEqual(sorted(p.name for p in safe.iterdir()), ["deep", "plan.json"])
+
     def test_batch_refuses_a_fixed_ext_recipe_that_collapses_two_sources_to_one_output(self):
         """final_path() falls back to each source's OWN extension by default, so files that only
         differ by extension don't collide -- but a recipe with a fixed "ext" (e.g. converting a
@@ -2514,6 +2675,95 @@ class OnePassRenderTests(MediaFixtures):
                                  "--work", "onepass_relative_work", "--dry-run", "--json", cwd=OUT).stdout)  # a relative --work too
         self.assertEqual((plan["render_path"], len(self._encodes(plan))), ("fused", 1), "the plan is the one command")
 
+    def test_a_still_and_a_text_layer_read_into_the_one_encode(self):
+        """#357, the first stage past fit, captions and loudness: a still layer (an input and a graph)
+        and a text layer (a drawtext chain) are read into the export's one graph. The render is one
+        encode, verified, and the layers land where the staged render puts them."""
+        logo = OUT / "onepass_logo.png"
+        sh("ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=120x60,format=rgba", "-frames:v", "1", logo)
+        docs = {}
+        for path in ("fused", "staged"):
+            proj = OUT / f"onepass_layers_{path}.json"
+            script("render.py", "--template", "reels", self.flat, "--cues", self.flat_cues, "--write-project", proj,
+                   "-o", OUT / f"onepass_layers_{path}.mp4", "--json")
+            p = json.loads(proj.read_text(encoding="utf-8"))
+            p["overlays"] = [{"image": str(logo), "position": "top-right"}, {"text": "Layer", "position": "bottom-left", "start": 1, "end": 3}]
+            p["output"] = str(OUT / f"onepass_layers_{path}.mp4")
+            proj.write_text(json.dumps(p), encoding="utf-8")
+            docs[path] = json.loads(script("render.py", proj, "--overwrite", "--json", *(["--staged"] if path == "staged" else [])).stdout)
+        fused, staged = docs["fused"], docs["staged"]
+        self.assertEqual((fused["render_path"], fused["render_path_reason"]), ("fused", None))
+        self.assertEqual(len(self._encodes(fused)), 1, fused["commands"])
+        self.assertTrue(fused["verified"] and staged["verified"])
+        self.assertIn("overlays", fused["stages"])
+        for t in (0.5, 2.0):  # the logo alone, then the logo and the text
+            frames = []
+            for path in ("fused", "staged"):
+                frames.append(subprocess.run(["ffmpeg", "-v", "error", "-ss", str(t), "-i", str(OUT / f"onepass_layers_{path}.mp4"),
+                                              "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout)
+            red = [sum(1 for i in range(0, len(f), 3) if f[i] > 200 and f[i + 1] < 60 and f[i + 2] < 60) for f in frames]
+            self.assertGreater(red[0], 5000, t)  # the 120x60 logo is there
+            self.assertLess(abs(red[0] - red[1]), red[1] * 0.05, (t, red))
+
+    def test_captions_with_emoji_drawn_as_pngs_read_into_the_one_encode(self):
+        """#357, the second stage: caption.py draws an emoji it has a PNG for as an overlay input,
+        so its plan is a graph, not a chain. That graph is read into the export's like a still
+        layer's: one encode, verified, and the emoji on the pixels the staged render puts them."""
+        from _fixtures import _emoji_assets
+        cues = OUT / "onepass_emoji_cues.txt"
+        cues.write_text("0:00-0:02 Party \U0001f389 time\n0:02-0:04 Thumbs \U0001f44d up\n", encoding="utf-8")
+        docs = {}
+        with unittest.mock.patch.dict(os.environ, {"FFMPEG_SKILL_EMOJI_ASSETS": str(_emoji_assets())}):
+            for path in ("fused", "staged"):
+                proj = OUT / f"onepass_emoji_{path}.json"
+                proj.write_text(json.dumps({"clips": [{"src": str(self.flat)}], "frame": {"aspect": "9:16", "fit": "crop"},
+                                            "captions": {"text": str(cues)}, "export": {"preset": "reels"},
+                                            "output": str(OUT / f"onepass_emoji_{path}.mp4")}), encoding="utf-8")
+                docs[path] = json.loads(script("render.py", proj, "--overwrite", "--json", *(["--staged"] if path == "staged" else [])).stdout)
+        fused, staged = docs["fused"], docs["staged"]
+        self.assertEqual((fused["render_path"], fused["render_path_reason"]), ("fused", None))
+        self.assertEqual(len(self._encodes(fused)), 1, fused["commands"])
+        self.assertIn(".png", self._encodes(fused)[0])  # the emoji are inputs of the one encode
+        self.assertTrue(fused["verified"] and staged["verified"])
+        for t, rgb in ((1.0, (255, 165, 0)), (3.0, (255, 215, 0))):  # 1f389 is orange, 1f44d gold (_emoji_assets)
+            counts = []
+            for path in ("fused", "staged"):
+                f = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(t), "-i", str(OUT / f"onepass_emoji_{path}.mp4"), "-frames:v", "1",
+                                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+                counts.append(sum(1 for i in range(0, len(f), 3) if all(abs(f[i + k] - rgb[k]) < 40 for k in range(3))))
+            self.assertGreater(counts[0], 500, (t, counts))  # the emoji is drawn
+            self.assertLess(abs(counts[0] - counts[1]), counts[1] * 0.1, (t, counts))
+
+    def test_graphics_templates_read_into_the_one_encode(self):
+        """#357, the third stage: a graphics template plans itself like a layer (a chain, or a graph
+        of colour sources over the picture) and reads into the export's one graph, in the staged
+        order (captions, graphics, overlays). One encode, verified, and the lower third's accent bar
+        on the pixels the staged render puts it."""
+        docs = {}
+        for path in ("fused", "staged"):
+            proj = OUT / f"onepass_graphics_{path}.json"
+            proj.write_text(json.dumps({"clips": [{"src": str(self.flat)}], "frame": {"aspect": "9:16", "fit": "crop"},
+                                        "captions": {"text": str(self.flat_cues)},
+                                        "graphics": [{"template": "lower-third", "name": "Ada Lovelace", "title": "Analyst", "start": 0.5, "end": 3.5},
+                                                     {"template": "progress"}],
+                                        "overlays": [{"text": "Layer", "position": "top-left"}],
+                                        "export": {"preset": "reels"}, "output": str(OUT / f"onepass_graphics_{path}.mp4")}), encoding="utf-8")
+            docs[path] = json.loads(script("render.py", proj, "--overwrite", "--json", *(["--staged"] if path == "staged" else [])).stdout)
+        fused, staged = docs["fused"], docs["staged"]
+        self.assertEqual((fused["render_path"], fused["render_path_reason"]), ("fused", None))
+        self.assertEqual(len(self._encodes(fused)), 1, fused["commands"])
+        self.assertTrue(fused["verified"] and staged["verified"])
+        self.assertIn("graphics", fused["stages"])
+        for t in (0.2, 2.0):  # before the lower third (the progress bar only), then both
+            counts = []
+            for path in ("fused", "staged"):
+                f = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(t), "-i", str(OUT / f"onepass_graphics_{path}.mp4"), "-frames:v", "1",
+                                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+                diff = sum(1 for i in range(0, len(f), 3) if max(abs(f[i + k] - 0x60) for k in range(3)) > 40)
+                counts.append(diff)  # pixels off the flat grey: captions, graphics and the layer
+            self.assertGreater(counts[0], 2000, (t, counts))
+            self.assertLess(abs(counts[0] - counts[1]), counts[1] * 0.05, (t, counts))
+
     def test_every_reason_for_the_staged_path_is_named(self):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from _fixtures import make_multistream
@@ -2538,8 +2788,8 @@ class OnePassRenderTests(MediaFixtures):
             "export_not_a_platform_preset": ({"export": {"preset": "h265"}}, []),
             "clips_cut_or_joined": ({"clips": [{"src": str(self.flat), "in": 0, "out": 2}]}, []),
             "silence_stage": ({"silence": {"threshold": -40}}, []),
-            "graphics_stage": ({"graphics": [{"template": "lower-third", "name": "A", "start": 0, "end": 1}]}, []),
-            "overlays_stage": ({"overlays": [{"text": "hi"}]}, []), "audio_stage": ({"audio": {"gain": 1}}, []),
+            # a moving or keyed layer is its own stage; a still or text one reads into the one graph (below)
+            "overlays_stage": ({"overlays": [{"video": str(self.flat)}]}, []), "audio_stage": ({"audio": {"gain": 1}}, []),
             "audiogram_stage": ({"audiogram": {"background": "black"}}, []),
             "fit_not_one_picture_chain": ({"fit": {"duration": 3, "method": "trim"}}, []),
             "fit_changes_frame_rate": ({"frame": {"aspect": "9:16", "fit": "crop", "fps": 25}}, []),
@@ -2561,15 +2811,16 @@ class OnePassRenderTests(MediaFixtures):
             proc = reason("silent", None, src=silent)
             self.assertEqual(json.loads(proc.stdout)["render_path_reason"], "loudness_not_planned")
             self.assertIn("render path: staged (loudness_not_planned)", proc.stderr)
-        # a stage whose plan does not read into one chain, or that refused: emoji drawn as PNG overlays are
-        # inputs of their own (only where libass draws no colour, so the plans are given here)
+        # a stage whose plan refused, or does not read into the one graph (here a sound filter of its
+        # own), so the plans are given here
         sys.path.insert(0, str(SCRIPTS))
         import render
         work = OUT / "onepass_unit"
         work.mkdir(exist_ok=True)
         for name, script_name, command in (
                 ("fit_not_planned", "fit.py", None), ("captions_not_planned", "caption.py", None),
-                ("captions_not_one_picture_chain", "caption.py", ["ffmpeg", "-i", "x", "-i", "e.png", "-filter_complex", "[0:v][1:v]overlay", "o"])):
+                ("captions_not_one_picture_chain", "caption.py", ["ffmpeg", "-i", "x", "-vf", "null", "-af", "volume=2", "o"]),
+                ("graphics_stage", "graphics.py", None)):
             with self.subTest(reason=name):
                 def planned(script_, argv, command=command, script_name=script_name, **spec):
                     if script_ == script_name:
@@ -2577,7 +2828,8 @@ class OnePassRenderTests(MediaFixtures):
                     return {"command": ["ffmpeg", "-i", "x", "-vf", "null", "o"]}
                 with unittest.mock.patch.object(render, "stage_recipe", planned), unittest.mock.patch.object(render, "sh") as export:
                     why, _ = render.render_fused(str(self.flat), work, ".mp4", {"aspect": "9:16"}, ["--aspect", "9:16"],
-                                                 ["--text", str(self.flat_cues)], None, [], str(work / "o.mp4"))
+                                                 ["--text", str(self.flat_cues)], None, [], str(work / "o.mp4"),
+                                                 graphics_argvs=[["--template", "title", "--title", "T"]])
                 self.assertEqual(why, name)
                 export.assert_not_called()
 
@@ -4403,9 +4655,10 @@ class TimelineExportTests(unittest.TestCase):
     def test_the_export_and_fit_py_read_one_aspect_grammar(self):
         """The render hands frame.aspect to fit.py --aspect, so the export refuses what fit.py
         refuses: it once read "16/9" and "2.39:1" and wrote a sequence for a project whose render
-        then failed with fit.py's "bad aspect"."""
+        then failed with fit.py's "bad aspect". `0:9` and `+16:9` are refused by both since
+        4.40.40 (a 200x200 frame for 0:9 with --width 200 was no "no aspect")."""
         tl_mod = self._tl()
-        for aspect in ("16:9", "4:5", "16/9", "2.39:1", "0:9", "wide"):
+        for aspect in ("16:9", "4:5", "16/9", "2.39:1", "0:9", "+16:9", "wide"):
             with self.subTest(aspect=aspect):
                 fit = subprocess.run([sys.executable, str(SCRIPTS / "fit.py"), str(self.dir / "a.mp4"), "--aspect", aspect,
                                       "--dry-run", "-o", str(self.dir / "aspect.mp4")],
@@ -4417,8 +4670,7 @@ class TimelineExportTests(unittest.TestCase):
                 except tl_mod.TimelineError:
                     exported = False
                 self.assertEqual(exported, fit.returncode == 0, fit.stderr[-300:])
-                # 0:9 is a zero ratio -- no aspect, as fit.py ran it in 2.2.1 -- in both
-                self.assertEqual(exported, aspect in ("16:9", "4:5", "0:9"))
+                self.assertEqual(exported, aspect in ("16:9", "4:5"))
         # ...but only an aspect the render hands to fit.py: when the project's own fit.aspect
         # replaces it, the render completes (sized by frame_from_preset()'s 2.2.1 match) and the
         # export writes that frame instead of refusing a project 2.2.1 exported
@@ -4967,8 +5219,10 @@ class MissingComponentFirstTests(unittest.TestCase):
                 self.assertEqual((rc_dry, rc), (1, 1), (dry, real))
                 keys = ("kind", "message", "reason", "details", "hint")
                 self.assertEqual({k: real["error"].get(k) for k in keys}, {k: dry["error"].get(k) for k in keys})
+                # the template's title reads into the one-pass export (#357), so the export's command
+                # is the one that names drawtext; still refused before any stage encodes
                 self.assertEqual((real["error"]["reason"], real["error"]["details"], real.get("stage")),
-                                 ("filter_missing", {"name": "drawtext"}, "graphics.py"), real)
+                                 ("filter_missing", {"name": "drawtext"}, "export.py" if name == "render.py" else "graphics.py"), real)
                 self.assertEqual(real["commands"], [], "no stage encoded before the refusal")
                 if first_stage:
                     self.assertNotIn(first_stage, stderr)
@@ -5269,7 +5523,7 @@ class Issue429DecidedTests(unittest.TestCase):
         ran was stored under the old key, and a later restore of the old file served an output made
         from the edited one. Here the recipe's own second step rewrites the first step's logo."""
         folder = self._folder("changed_while", n=1)
-        logo = folder / "logo.png"
+        logo = folder / "in" / "logo.png"  # inside the batch: a step writes nowhere else (GHSA-vp73-3mwv-x47j)
         sh("ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=32x32", "-frames:v", "1", logo)
         recipe = self._recipe(folder, [["overlay.py", "{in}", "--image", str(logo), "-o", "{out}"],
                                        ["look.py", "{in}", "-o", str(logo)]])

@@ -20,31 +20,15 @@ import math
 import re
 import sys
 from fractions import Fraction
-from typing import Any, List, Tuple
+from typing import Tuple
 
-from _common.decision import atempo_chain_with_lead, av_trim, conform_filter, delivered_rate, frame_durations, frame_rate, grid_at_or_after, on_frame, stream_starts
+from _common.decision import atempo_chain, av_trim, conform_filter, delivered_rate, frame_durations, frame_rate, grid_at_or_after, on_frame, stream_starts
 from _common.runner import with_mapped_chapters
 from _common import add_common, apply_common, aac_args, default_output, die, emit, ffmpeg_base, info, probe, run, video_args, X264_PRESETS, fmt_secs, time_arg
 from _common.emit import input_length, refuse_still
 
 MAX_SPEED = 20.0
 MIN_SPEED = 0.05
-
-
-def atempo_chain(factor: float, sample_rate: Any = 0) -> str:
-    """atempo accepts 0.5..100 per instance; chain for factors outside that range. The chain is
-    led by the samples atempo leaves out (atempo_chain_with_lead, at the track's `sample_rate`):
-    without them every segment's sound came out 21 ms early at 1x and 40 ms at 0.5x (#523)."""
-    parts: List[str] = []
-    remaining = factor
-    while remaining < 0.5:
-        parts.append("0.5")
-        remaining /= 0.5
-    while remaining > 100.0:
-        parts.append("100.0")
-        remaining /= 100.0
-    parts.append(f"{remaining:.6f}")
-    return atempo_chain_with_lead(parts, sample_rate)
 
 
 def parse_segment(raw: str) -> Tuple[float, float, float]:
@@ -92,7 +76,9 @@ def main() -> int:
         if not re.fullmatch(r"\d+(\.\d*)?|\.\d+", args.speed):
             die(f"--speed takes one FACTOR, got {args.speed!r}; several spans are --segment START-END:FACTOR, repeated")
         a, b = time_arg(args.start or "0", "--start"), time_arg(args.end, "--end") if args.end else dur
-        segments = [parse_segment(f"{x!r}-{y!r}:{f}") for x, y, f in ((0.0, a, "1"), (a, b, args.speed), (b, dur, "1")) if y - x > 1e-3 or f != "1"]
+        segments = [parse_segment(f"{x:.9f}-{y:.9f}:{f}") for x, y, f in ((0.0, a, "1"), (a, b, args.speed), (b, dur, "1")) if y - x > 1e-3 or f != "1"]
+        if not segments:  # --speed 1 over a clip of no length (a dry run's pending input): nothing is left to ramp
+            die(f"--speed {args.speed} from {a:g} to {b:g} leaves no span of the clip (0..{dur:.3f}) to ramp")
     if abs(segments[0][0] - 0.0) > 0.01:
         die(f"segments must start at 0, first segment starts at {segments[0][0]:g}")
     if abs(segments[-1][1] - dur) > 0.5:
