@@ -466,34 +466,82 @@ def _wait_with_open_stdin(proc):
     return (out[0] if out else ""), (err[0] if err else "")
 
 
+_DRY_RUNS: "dict" = {}
+
+
+def dry_runs():
+    """tool -> (result document, stderr) of every writing tool of the sweep's table, run once with --dry-run --json on a
+    chaptered clip and kept for the guards that read them (NotMeasuredGuard, TextGuard)."""
+    if not _DRY_RUNS:
+        import atexit
+        import shutil
+        tmp = tempfile.mkdtemp(prefix="ffskill-guard-dry-")
+        atexit.register(shutil.rmtree, tmp, True)
+        src = Path(tmp) / "plain.mkv"
+        chaptered_clip(src)
+        facts = sweep.facts_for(str(src), tmp)
+        for tool, (args, ext) in sweep.TABLE.items():
+            if ext:
+                doc, proc = sweep.run_json([sys.executable, str(ROOT / "scripts" / f"{tool.split()[0]}.py"), str(src), *[a.format(**facts) for a in args],
+                                            "-o", str(Path(tmp) / f"dry{ext}"), "--dry-run", "--json"])
+                _DRY_RUNS[tool] = (doc, proc.stderr or "")
+    return _DRY_RUNS
+
+
 class NotMeasuredGuard(unittest.TestCase):
     """not_measured (#663 and five before it): a value is reported as measured where nothing was
     measured. Every tool of the sweep's table is run with --dry-run (nothing is written, so
     nothing about the output can be known) and must say so: verified false, no probe, no `wrote`,
-    the output measurements null. And in every result of the sweep guards' real runs, a record
+    the output measurements null, and a `would write` line on stderr that prints none of the dry-run
+    stub's unmeasured readings (`(0.000s, 0x0, None/None, correct)` from color.py, `0 chapters` from
+    metadata.py on a chaptered clip). And in every result of the sweep guards' real runs, a record
     that names no file (`file: null`) carries no boolean judgement about that file."""
 
+    STUB = re.compile(r"\b0\.000s|\b0x0\b|\bNone\b|\b0(?:\.0+)?fps\b|\b0ch\b|\b0Hz\b|\b0 chapters\b")
+
     def test_a_dry_run_reports_nothing_about_an_output_it_did_not_write(self):
+        claimed = {}
+        for tool, (doc, stderr) in dry_runs().items():
+            if not isinstance(doc, dict) or doc.get("status") != "completed":
+                claimed[tool] = "did not complete, so it was not checked"
+                continue
+            wrong = [k for k in ("probe", "wrote", "output_identity") if doc.get(k)]
+            wrong += ["verified"] if doc.get("verified") else []
+            wrong += [k for k in ("duration", "width", "height", "fps", "size_bytes") if doc.get(k) is not None]
+            wrong += [line for line in stderr.splitlines() if "would write" in line and self.STUB.search(line)]
+            if wrong:
+                claimed[tool] = wrong
+        self.assertEqual(claimed, {})
+
+
+class TextGuard(unittest.TestCase):
+    """text_presentation: a value written in a form nobody would type. A negative zero in a planned
+    command (color.py's `gm=-0` for no tint, sync.py's `-itsoffset -0.000000` for a reference that
+    starts at 0, audio.py's `volume=-0` for --duck-amount 0) is the same number as 0 to ffmpeg and
+    reads as a sign error to a person checking the plan. Every writing tool of the sweep's table, and
+    the two hand-swept calls that reached one, plan no option value of -0 (decision.number writes
+    them); `PTS-0.000000` is a subtraction, not a value, and is left."""
+
+    NEGATIVE_ZERO = re.compile(r"(?:^|(?<=[=\s:',]))-0(?:\.0+)?(?=$|[\s,'\[\]]|:(?!\d))")  # not `-map -0:2`, a stream left out
+
+    def test_no_command_plans_a_value_of_negative_zero(self):
+        found = {tool: hits for tool, (doc, _) in dry_runs().items()
+                 if (hits := [m for c in (doc or {}).get("commands", []) for m in self.NEGATIVE_ZERO.findall(c)])}
+        self.assertGreater(len(dry_runs()), 20)
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "plain.mkv"
-            chaptered_clip(src)
-            facts = sweep.facts_for(str(src), tmp)
-            claimed = {}
-            for tool, (args, ext) in sweep.TABLE.items():
-                if not ext:
-                    continue
-                cmd = [sys.executable, str(ROOT / "scripts" / f"{tool.split()[0]}.py"), str(src), *[a.format(**facts) for a in args],
-                       "-o", str(Path(tmp) / f"dry{ext}"), "--dry-run", "--json"]
-                doc, _ = sweep.run_json(cmd)
-                if not isinstance(doc, dict) or doc.get("status") != "completed":
-                    claimed[tool] = "did not complete, so it was not checked"
-                    continue
-                wrong = [k for k in ("probe", "wrote", "output_identity") if doc.get(k)]
-                wrong += ["verified"] if doc.get("verified") else []
-                wrong += [k for k in ("duration", "width", "height", "fps", "size_bytes") if doc.get(k) is not None]
-                if wrong:
-                    claimed[tool] = wrong
-            self.assertEqual(claimed, {})
+            mkv, clip, late = Path(tmp) / "plain.mkv", Path(tmp) / "plain.mp4", Path(tmp) / "late.ts"
+            chaptered_clip(mkv)  # its sound starts at -0.021 s; the .mp4 copy's at 0, the reference sync.py met
+            for out in (clip, late):
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(mkv), "-map", "0:v", "-map", "0:a", "-c", "copy", str(out)], check=True)
+            self.assertEqual(sweep.run_json([sys.executable, str(ROOT / "scripts" / "probe.py"), str(clip), "--field", "start_time"])[1].stdout.strip(), "0.0")
+            for name, cmd in (("sync --replace-audio", ["sync.py", str(clip), str(late), "--replace-audio"]),
+                              ("audio --duck-amount 0", ["audio.py", str(clip), "--music", str(late), "--duck", "--duck-amount", "0"])):
+                doc, proc = sweep.run_json([sys.executable, str(ROOT / "scripts" / cmd[0]), *cmd[1:], "-o", str(Path(tmp) / "o.mp4"), "--dry-run", "--json"])
+                self.assertEqual((doc or {}).get("status"), "completed", proc.stderr[-300:])
+                hits = [m for c in doc["commands"] for m in self.NEGATIVE_ZERO.findall(c)]
+                if hits:
+                    found[name] = hits
+        self.assertEqual(found, {})
 
 
 def judged_without_a_file(node, path=""):
@@ -703,6 +751,125 @@ class NumericGuard(unittest.TestCase):
                             taken[f"{tool} {flag}={value}"] = next((l for l in proc.stderr.splitlines() if l.startswith("error:")), "ran")[:160]
         self.assertEqual(taken, {})
 
+    def _dry(self, tool, *args):
+        return subprocess.run([sys.executable, str(ROOT / "scripts" / f"{tool}.py"), *map(str, args), "--dry-run", "--overwrite"],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+
+    def test_no_tool_reads_an_empty_value_as_not_given(self):
+        """`speedramp --end ""` ran to the clip's end, `multicam --switch ""` fell through to
+        --auto and `caption --srt ""` burnt nothing: a value typed with nothing in it (an unset
+        shell variable) was read as the option left out, on 70 options of 21 tools. Every string
+        option of every tool in the sweep's table is given "" in a dry run, and the shared step
+        refuses it unless the option's help says what empty means (metadata's tags clear)."""
+        clip = str(ROOT / "demos" / "footage" / "veo_sea.mp4")
+        doc = json.loads(subprocess.run([sys.executable, str(ROOT / "scripts" / "_contract.py"), "--json", "--static"],
+                                        capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+        strings = {t["name"]: {s["cli"][0]: s.get("description", "") for s in t["input_schema"]["properties"].values()
+                               if isinstance(s.get("cli"), list) and not s.get("common") and "enum" not in s and s["cli"][0] not in ("-o", "--output")
+                               and "string" in (s.get("type"), (s.get("items") or {}).get("type"))} for t in doc["tools"]}
+        taken, tried = {}, 0
+        with tempfile.TemporaryDirectory() as tmp:
+            facts = sweep.facts_for(clip, tmp)
+            calls = [(entry.split()[0], [a.format(**facts) for a in base], ext) for entry, (base, ext) in sweep.TABLE.items() if " " not in entry]
+            calls += [("multicam", [clip, "--auto", "1"], ".mp4"), ("speedramp", ["--speed", "2"], ".mp4")]
+            for tool, base, ext in calls:
+                for flag, text in strings[tool].items():
+                    if "empty" in text or (tool == "speedramp" and flag == "--segment"):
+                        continue
+                    args = [a for i, a in enumerate(base) if flag not in (a, base[i - 1] if i else None)]
+                    proc = self._dry(tool, clip, *args, f"{flag}=", *(["-o", Path(tmp) / f"empty{ext}"] if ext else []))
+                    tried += 1
+                    if proc.returncode == 0 or f"{flag} is empty" not in proc.stderr and "error: argument" not in proc.stderr:
+                        taken[f"{tool} {flag}=''"] = (proc.stderr.strip().splitlines() or ["ran"])[-1][:160]
+        self.assertGreater(tried, 100)
+        self.assertEqual(taken, {})
+
+    def test_no_tool_takes_a_negative_time(self):
+        """`look --at -1` wrote a frame stamped -1:59:59.000 as <stem>_-1.000s.png, and
+        `graphics --start -1`, `overlay --start/--end -1` and `look --compare-at -1` were planned:
+        the time grammar takes a sign, and only some tools checked it themselves. time_arg() refuses
+        it for every flag read through it (an offset that may be negative reads its sign first,
+        signed_time_arg). Each such flag, found in the scripts' source, is given -1 on every tool of
+        the sweep's table that reads it; `cut --remove` may still start a range before 0."""
+        clip = str(ROOT / "demos" / "footage" / "veo_sea.mp4")
+        read = re.compile(r'(?:time_arg|\b_t)\((?:args\.\w+(?:\[i\])?(?: or "0")?|t|comparison|per\([^()]*\)), *(?:[\w\[\]"\.() ]+, *)?"(--[a-z-]+)"')
+        flags = {p.stem: sorted(set(read.findall(p.read_text(encoding="utf-8")))) for p in (ROOT / "scripts").glob("*.py")}
+        self.assertTrue({"--at", "--compare-at"} <= set(flags["look"]) and {"--start", "--end"} <= set(flags["overlay"]), flags)
+        needs = {("look", "--compare-at"): ["--compare", clip], ("loudness", "--start"): ["--measure-only", "--stereo-width"],
+                 ("loudness", "--end"): ["--measure-only", "--stereo-width"]}
+        instead = {("cut", "--duration"): "--end", ("loop", "--duration"): "--times"}  # the base's option this one replaces
+        taken = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            facts = sweep.facts_for(clip, tmp)
+            for tool, (base, ext) in sweep.TABLE.items():
+                for flag in flags.get(tool, ()):
+                    args = ["--speed", "2"] if tool == "speedramp" else [a.format(**facts) for a in base]
+                    gone = {flag, instead.get((tool, flag), flag)}
+                    args = [a for i, a in enumerate(args) if not gone & {a, args[i - 1] if i else None}] + needs.get((tool, flag), [])
+                    proc = self._dry(tool, clip, *args, f"{flag}=-1", *(["-o", Path(tmp) / f"neg{ext}"] if ext else []))
+                    if f"{flag} '-1' is negative" not in proc.stderr:
+                        taken[f"{tool} {flag}=-1"] = (proc.stderr.strip().splitlines() or ["ran"])[-1][:160]
+            proc = self._dry("cut", clip, "--remove=-1-1", "-o", Path(tmp) / "remove.mp4")
+            self.assertEqual(proc.returncode, 0, proc.stderr[-300:])
+        self.assertEqual(taken, {})
+
+    def test_the_tools_swept_by_hand_take_no_number_outside_their_help(self):
+        """The guard above covers the sweep's table; the tools that need a second file were never
+        given an edge value, and read 0 as the option left out: `insert --width 0` sized the frame
+        from the still, `join --width/--height/--sample-rate 0` took the first clip's, `multicam
+        --auto 0` answered "give --switch or --auto", and `multicam --max-offset 0` reported an
+        offset it never searched for (sync refused it, A190). Each numeric option of each of them is
+        given the value past each end of its help's range, 0 for "> 0", and 1000000000."""
+        clip, still = ROOT / "demos" / "footage" / "veo_sea.mp4", ROOT / "demos" / "footage" / "slide_en_1.png"
+        calls = {"join": [clip, clip], "grid": [clip, clip, "--cols", "2", "--rows", "1"],
+                 "broll": [clip, "--insert", clip, "--at", "1", "--duration", "1"],
+                 "background": ["--width", "320", "--height", "240", "--duration", "1"], "insert": [still, "--duration", "1"],
+                 "multicam": [clip, clip, "--auto", "1"], "sync": [clip, clip]}
+        doc = json.loads(subprocess.run([sys.executable, str(ROOT / "scripts" / "_contract.py"), "--json", "--static"],
+                                        capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+        taken, tried = {}, set()
+        with tempfile.TemporaryDirectory() as tmp:
+            for t in (t for t in doc["tools"] if t["name"] in calls):
+                for s in t["input_schema"]["properties"].values():
+                    if s.get("type") not in ("integer", "number") or s.get("common") or not isinstance(s.get("cli"), list) or s["cli"][0] in ("--quality", "--crf"):
+                        continue
+                    flag, text = s["cli"][0], s.get("description", "")
+                    span = re.search(r"(-?\d+(?:\.\d+)?)\.\.(-?\d+(?:\.\d+)?)|> 0\b", text)
+                    base = [a for i, a in enumerate(calls[t["name"]]) if flag not in (a, calls[t["name"]][i - 1] if i else None)]
+                    for value in ["1000000000"] + (["0"] if span and span[0] == "> 0" else [f"{float(span[1]) - 1:g}", f"{float(span[2]) + 1:g}"] if span else []):
+                        proc = self._dry(t["name"], *base, f"{flag}={value}", *([] if t["name"] == "sync" else ["-o", Path(tmp) / "edge.mp4"]))
+                        tried.add(f"{t['name']} {flag}={value}")
+                        if f"{flag} {float(value):g} is outside what this option takes" not in proc.stderr and "invalid choice" not in proc.stderr:
+                            taken[f"{t['name']} {flag}={value}"] = (proc.stderr.strip().splitlines() or ["ran"])[-1][:160]
+        self.assertLessEqual({"insert --width=0", "join --sample-rate=0", "multicam --auto=0", "multicam --max-offset=0"}, tried)
+        self.assertEqual(taken, {})
+
+    def test_a_value_read_as_another_is_refused(self):
+        """Python's own number syntax and a name that stood for "not given": `look --tiles 1_0x1`
+        was a 10x1 sheet, `fit --aspect 0:9 --width 200` a 200x200 frame (not "no aspect"),
+        `+16:9` an aspect, `overlay --position 1_0,10` a position, `check --expect-changed
+        0-1@0,0,1_0,10` a rectangle; `fit --rect ... --duration crop` passed because any option
+        holding the word crop counted as unset; and `speedramp --end 0.00001` rebuilt its span
+        as `0.0-1e-05:2`, which the segment grammar then could not read."""
+        clip = ROOT / "demos" / "footage" / "veo_sea.mp4"
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "v.mp4"
+            for tool, args, said in (("look", ["--tiles", "1_0x1", "-o", Path(tmp) / "s.png"], "--tiles must look like 4x3"),
+                                     ("look", ["--tiles", "+2x2", "-o", Path(tmp) / "s.png"], "--tiles must look like 4x3"),
+                                     ("fit", ["--aspect", "0:9", "--width", "200", "-o", out], "bad aspect '0:9'"),
+                                     ("fit", ["--aspect", "+16:9", "-o", out], "bad aspect '+16:9'"),
+                                     ("overlay", ["--text", "x", "--position", "1_0,10", "-o", out], "bad --position '1_0,10'"),
+                                     ("check", ["--compare", clip, "--expect-changed", "0-1@0,0,1_0,10"], "the rectangle is X,Y,W,H"),
+                                     ("fit", ["--rect", "100:100", "--duration", "crop", "-o", out], "run --duration as a second fit.py step"),
+                                     ("speedramp", ["--speed", "2", "--end", "0.00001", "-o", out], "holds no frame")):
+                with self.subTest(tool=tool, args=args):
+                    proc = self._dry(tool, clip, *args)
+                    self.assertNotEqual(proc.returncode, 0, proc.stderr[-300:])
+                    self.assertIn(said, proc.stderr)
+            for tool, args in (("look", ["--tiles", "2x2", "-o", Path(tmp) / "s.png"]), ("fit", ["--aspect", "16:9", "-o", out]),
+                               ("overlay", ["--text", "x", "--position", "10,-20", "-o", out]), ("fit", ["--rect", "100:100", "--fit", "crop", "-o", out])):
+                self.assertEqual(self._dry(tool, clip, *args).returncode, 0, (tool, args))
+
     def test_a_range_a_shared_type_states_is_refused_on_every_tool_that_takes_it(self):
         """--fps is one type (decision.fps_value) in fifteen tools; fourteen refused 0 by hand and
         caption.py read it as unset. The type states its range (`fps_value.range`) and runner's
@@ -729,11 +896,74 @@ class NumericGuard(unittest.TestCase):
                     taken[f"{tool} {flag}=0"] = err.get("message") or proc.stderr[-160:]
         self.assertEqual(taken, {})
 
+    def test_no_tool_checks_a_bound_the_shared_step_has_already_refused(self):
+        """Two dozen of the tools' own range checks could never be true: the shared step refuses
+        the same values first (denoise.py's `>= 0`, redact.py's `--x/--y must be >= 0`, audio.py's
+        fades and --duck-amount, metadata.py's --max-chapters ...), so each kept a message no caller
+        saw and a second reading of the option to keep in step. Every comparison of a parsed
+        numeric option with a constant, in every tool, is read against runner.taken_range(): one
+        that only refuses values the shared step refuses is dead. An option the tool assigns
+        itself (crop.py's --x from --rect) is skipped. A range the tool needs is written in the
+        help, where the shared step reads it (stabilize.py's 1..10)."""
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import _contract
+        from _common.runner import taken_range
+
+        def const(node):
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+                return None if const(node.operand) is None else -const(node.operand)
+            return node.value if isinstance(node, ast.Constant) and type(node.value) in (int, float) else None
+
+        def refused(op, c, side):
+            """the values `option op c` (side 'left') or `c op option` (side 'right') is true for, as (below, above):
+            below = refuses everything under c (inclusive?), above = everything over c."""
+            flip = {ast.Lt: ast.Gt, ast.LtE: ast.GtE, ast.Gt: ast.Lt, ast.GtE: ast.LtE}
+            op = flip.get(type(op), type(op)) if side == "right" else type(op)
+            return {ast.Lt: ("below", c, False), ast.LtE: ("below", c, True), ast.Gt: ("above", c, False), ast.GtE: ("above", c, True)}.get(op)
+
+        dead, read = [], 0
+        for path in sorted((ROOT / "scripts").glob("[a-z]*.py")):
+            try:
+                actions = {a.dest: a for a in _contract._capture_parser(path)._actions
+                           if a.dest not in ("timeout", "length_samples") and (a.type in (int, float) or getattr(a.type, "json_type", None) == "number")}
+            except Exception:  # noqa: BLE001 -- a module with no parser (render's helpers) has no option to read
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            assigned = {t.attr for n in ast.walk(tree) if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign))
+                        for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) for t in ([t] if not isinstance(t, ast.Tuple) else t.elts)
+                        if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "args"}
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Compare):
+                    continue
+                terms, verdicts = [node.left, *node.comparators], []
+                for i, op in enumerate(node.ops):
+                    left, right = terms[i], terms[i + 1]
+                    opt, other, side = (left, right, "left") if isinstance(left, ast.Attribute) else (right, left, "right")
+                    if not (isinstance(opt, ast.Attribute) and isinstance(opt.value, ast.Name) and opt.value.id == "args"
+                            and opt.attr in actions and opt.attr not in assigned and const(other) is not None and refused(op, const(other), side)):
+                        verdicts.append(False)  # a bound the step cannot know (len(streams)) keeps the check alive
+                        continue
+                    read += 1
+                    low, high, stated = taken_range(actions[opt.attr])
+                    kind, c, inclusive = refused(op, const(other), side)
+                    if len(node.ops) > 1:  # `lo <= v <= hi` is read as `not (...)`: each bound refuses the other side
+                        kind, inclusive = ("above" if kind == "below" else "below"), not inclusive
+                    if kind == "below":   # true for v < c (or <=): never, when the step refuses every value under low
+                        verdicts.append(c < low or (c == low and (not inclusive or stated == "> 0")))
+                    else:                 # true for v > c (or >=): never past high
+                        verdicts.append(c > high or (c == high and not inclusive))
+                if verdicts and all(verdicts):
+                    dead.append(f"{path.name}:{node.lineno} {ast.unparse(node)} (the shared step takes {stated or f'{low:g}..{high:g}'})")
+        self.assertGreater(read, 20)
+        self.assertEqual(dead, [])
+
     def test_a_refusal_names_an_option_the_way_the_caller_typed_it(self):
         """`freeze.py --duration 0` was refused as `--hold must be > 0`, a spelling the caller never
         wrote. Every numeric option with two long spellings, on every tool in the sweep's table, is
-        given 0 and -1 under each spelling; a refusal names that spelling and no other
-        (emit.typed_spellings, run by die() on every message and hint)."""
+        given 0 and -1 under each spelling, and a float one nan under --json (argparse's refusal,
+        which names the argument by all its spellings); a refusal names that spelling, once, and no
+        other (emit.typed_spellings, run by die() on every message and hint): straighten.py --degrees
+        nan --json said `--degrees/--degrees`."""
         clip = str(ROOT / "demos" / "footage" / "veo_sea.mp4")
         sys.path.insert(0, str(ROOT / "scripts"))
         import _contract
@@ -745,21 +975,59 @@ class NumericGuard(unittest.TestCase):
                     continue
                 for a in _contract._capture_parser(ROOT / "scripts" / f"{tool}.py")._actions:
                     longs = [o for o in a.option_strings if o.startswith("--")]
-                    if len(longs) < 2 or a.type not in (int, float) or set(longs) & set(base):  # the base gives it already
+                    if len(longs) < 2 or a.type not in (int, float):
                         continue
+                    given = [i for i, x in enumerate(base) if x in longs]  # the base gives it (straighten's --degrees): this run does
+                    rest = [x for i, x in enumerate(base) if not given or i not in (given[0], given[0] + 1)]
                     for spelling in longs:
-                        for value in ("0", "-1"):
+                        for value in ("0", "-1", "nan") if a.type is float else ("0", "-1"):
                             out = ["-o", str(Path(tmp) / f"alias{ext}")] if ext else []
-                            proc = subprocess.run([sys.executable, str(ROOT / "scripts" / f"{tool}.py"), clip, *[x.format(**facts) for x in base],
-                                                   f"{spelling}={value}", *out, "--dry-run", "--overwrite"], capture_output=True, text=True,
-                                                  encoding="utf-8", errors="replace", timeout=120)
+                            proc = subprocess.run([sys.executable, str(ROOT / "scripts" / f"{tool}.py"), clip, *[x.format(**facts) for x in rest],
+                                                   f"{spelling}={value}", *out, "--dry-run", "--overwrite", *(["--json"] if value == "nan" else [])],
+                                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
                             tried += 1
                             said = "\n".join(l for l in proc.stderr.splitlines() if l.startswith(("error:", "hint:")))
                             others = [o for o in longs if o != spelling and re.search(rf"(?<![\w-]){re.escape(o)}(?![\w-])", said)]
+                            others += [f"{spelling}/{spelling}"] if f"{spelling}/{spelling}" in said else []
                             if proc.returncode and others:
                                 named[f"{tool} {spelling}={value}"] = said[:160]
         self.assertGreater(tried, 10)
         self.assertEqual(named, {})
+
+    def test_no_tool_ends_in_a_traceback_on_an_edge_value(self):
+        """A value past what a tool computed with ended in a Python traceback and no document: loop
+        --crossfade 1e308 (an infinite frame count), caption --fps 0.0001 (a modulo by zero), an empty
+        caption --offset, fit --fps 0.0001 (a TimelineError). Every option that takes a value, number
+        or time, of every tool in the sweep's table is given 1e308, 0.0001, an empty string and '²' (a
+        digit int() cannot read) in a dry run under --json. Any traceback fails, and so does the
+        document runner's excepthook prints for it (kind internal): each value is refused or taken."""
+        import concurrent.futures
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import _contract
+        clip = str(ROOT / "demos" / "footage" / "veo_sea.mp4")
+        crashed, calls = {}, []
+        with tempfile.TemporaryDirectory() as tmp:
+            facts = sweep.facts_for(clip, tmp)
+            for tool, (base, ext) in sweep.TABLE.items():
+                if " " in tool or tool == "verify":  # verify.py has no dry run
+                    continue
+                for a in _contract._capture_parser(ROOT / "scripts" / f"{tool}.py")._actions:
+                    flag = next((o for o in a.option_strings if o.startswith("--")), None)
+                    if flag and a.nargs != 0 and not a.choices and flag not in ("--output", "--plan", "--timeout") and flag not in base:
+                        calls += [(tool, base, ext, flag, value) for value in ("1e308", "0.0001", "", "\u00b2")]
+
+            def call(n, tool, base, ext, flag, value):
+                out = ["-o", str(Path(tmp) / f"tb{n}{ext}")] if ext else []
+                proc = subprocess.run([sys.executable, str(ROOT / "scripts" / f"{tool}.py"), clip, *[x.format(**facts) for x in base],
+                                       f"{flag}={value}", *out, "--dry-run", "--json", "--overwrite"], capture_output=True, text=True,
+                                      encoding="utf-8", errors="replace", timeout=120, stdin=subprocess.DEVNULL)
+                if "Traceback (most recent call last)" in proc.stderr or '"kind": "internal"' in proc.stdout:
+                    crashed[f"{tool} {flag}={value!r}"] = proc.stderr.strip().splitlines()[-1][:160]
+
+            self.assertGreater(len(calls), 400)
+            with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                list(pool.map(lambda job: call(*job), [(n, *c) for n, c in enumerate(calls)]))
+        self.assertEqual(crashed, {})
 
 
 _OUTPUT_FLAGS = {"-o", "--output", "--out", "--output-dir", "--out-dir", "--outdir"}
@@ -936,6 +1204,42 @@ def _hand_rolled_slot_tests(tree) -> "list[int]":
                             and any(isinstance(s, ast.Name) and s.id == g.target.id for s in ast.walk(n.left)):
                         lines.append(n.lineno)
     return sorted(set(lines))
+
+
+class EscapingGuard(unittest.TestCase):
+    """escaping (#558's still and filter paths, the review page, and this): caller text quoted back
+    in another form than the caller gave it. The result document printed a Japanese file name as
+    typed while multicam.py --write-project, render.py --write-project, silence.py --timemap,
+    export.py's manifest, loudness.py --measure-only and doctor --json wrote `\\u30af`. Every JSON a
+    script writes goes through emit.json_text(); a json.dumps whose text is printed, written or
+    kept in a name to be written later fails here, in every file under scripts/."""
+
+    WRITERS = {"print", "write", "write_text", "write_sidecar"}
+
+    def test_every_json_a_tool_writes_goes_through_json_text(self):
+        found, seen = [], 0
+        for path in sorted((ROOT / "scripts").rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for stmt in ast.walk(tree):
+                if not isinstance(stmt, (ast.Expr, ast.Assign, ast.Return, ast.With)) or isinstance(stmt, ast.With):
+                    continue
+                dumps = [n for n in ast.walk(stmt) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                         and n.func.attr == "dumps" and getattr(n.func.value, "id", "") == "json"]
+                seen += len(dumps)
+                written = any(isinstance(n, ast.Call) and _call_name(n) in self.WRITERS for n in ast.walk(stmt))
+                top = stmt.value if isinstance(stmt, ast.Assign) else None
+                while isinstance(top, ast.BinOp):  # `text = json.dumps(...) + "\n"`, written a few lines on
+                    top = top.left
+                kept = top in dumps and all(isinstance(t, ast.Name) for t in stmt.targets)
+                if dumps and (written or kept) and path.name != "emit.py":
+                    found.append(f"{path.relative_to(ROOT)}:{stmt.lineno}")
+        self.assertGreater(seen, 5)  # the hashes, environment values and the helper itself are still read
+        self.assertEqual(found, [])
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from _common.emit import json_text
+        self.assertEqual(json_text({"src": "\u30af \u30ea\u30c3\u30d7.mp4"}), '{"src": "\u30af \u30ea\u30c3\u30d7.mp4"}')
+        lone = "caf\udce9.mp4"  # a POSIX name that is not UTF-8: escaped, so it encodes and reads back as the same name
+        self.assertEqual(json.loads(json_text({"src": lone}).encode("utf-8")), {"src": lone})
 
 
 class TestClassGuard(unittest.TestCase):

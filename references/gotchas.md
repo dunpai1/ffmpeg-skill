@@ -16,7 +16,7 @@ The one-line form each section below starts from (SKILL.md keeps a shorter line 
 - VFR phone/screen clips: re-encodes go CFR; `cut.py` re-encodes measured VFR (`--vfr-guard average`: 2.x rule); odd rate: `fit.py --fps`. -> [#variable-frame-rate](#variable-frame-rate)
 - Sync/multicam `confidence` under 0.3 (or a huge offset) is suspect — check every camera; these align audio, never lip sync. -> [#sync-multicam-and-drift](#sync-multicam-and-drift)
 - "Normalised" audio can still clip (check true peak); ambience at -40 LUFS or below must never be raised to a speech target. -> [#loudness-and-ambience](#loudness-and-ambience)
-- Captions burned before a crop/resize land off-frame; burned small then upscaled by `export.py` come out soft. -> [#captions-fonts-and-text-order](#captions-fonts-and-text-order)
+- Captions burned before a crop/resize land off-frame; burned small then upscaled by `export.py` come out soft; a source's own burned-in subtitles survive a reframe and no check sees them (look first). -> [#captions-fonts-and-text-order](#captions-fonts-and-text-order)
 - Emoji need `--emoji-assets DIR` (a PNG per glyph) to render in colour; without it they come out monochrome, reported. -> [#emoji](#emoji)
 - Non-Latin text picks a font by script (`graphics.py` shapes Devanagari, Bengali, Tamil, Thai via libass; drawtext cannot); no font = failed job. -> [#fonts-by-script](#fonts-by-script)
 - `--fit crop` 16:9→9:16 throws away 70% of the width; "60 seconds" by speed or by trim are different answers — say which and why. -> [#reframing-fps-and-duration](#reframing-fps-and-duration)
@@ -185,6 +185,14 @@ text. Captions burned at an intermediate size and then upscaled by `export.py`
 come out soft (a 1280x720 source fit to 9:16 is 406x720 until export scales it to
 1080x1920) — fit to the delivery size first
 (`fit.py --width 1080 --height 1920`), then caption, then export.
+
+A source that already has burned-in subtitles keeps them through a reframe. They are pixels,
+not a track, so `probe.py` and `check.py`'s `subtitles` row (which reads subtitle tracks) do not
+see them, and new captions burned on top show the same line twice while every check passes
+(#902). Look at a frame first (`look.py IN --at T`). If a band at the bottom holds old text,
+crop it away before reframing when the framing allows (`crop.py IN --x 0 --y 0 --width W
+--height H`, then `fit.py`), or cover a known, still box with `redact.py --mode blur` or
+`--mode delogo`. Then caption.
 
 Cue length and timing are handled for you since 1.12: `caption.py` wraps every
 cue to the safe area by measured width at the chosen `--size`, splits a cue past
@@ -384,7 +392,8 @@ Anything chained by hand through three re-encodes should be one `render.py`
 project instead, so the plan is one file and the user can change one number.
 Re-encodes use x264 `medium`; for long files add `--preset veryfast` to
 intermediates and keep the default for the final export. `render.py` encodes its intermediates at
-`superfast` by itself since 2.16 (veryfast in 2.15) when its project ends in an encoding export
+`superfast` by itself since 2.16 (veryfast in 2.15) when its project ends in an encoding export,
+and its clip cuts when two or more clips are joined
 (`--intermediate-preset medium` turns it off). On Apple Silicon,
 `--hw` (or `FFMPEG_SKILL_HW=1` for the machine) moves h264/hevc/prores encodes to
 VideoToolbox: 2–7× faster, 1.1–2.9× the bytes at the same quality (1.9–3.5× on HDR). Off macOS

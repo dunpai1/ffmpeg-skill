@@ -36,11 +36,11 @@ from typing import Any, Dict, List, Optional
 
 from _platforms import PLATFORMS, PLATFORM_CHOICES, safe_margins_px, resolve as resolve_platform
 from _common import still_input_args  # noqa: E402
-from _common import STATE, script_font_for_text, drawtext_clean, drawtext_line_metrics, drawtext_text_opts, drawtext_draws_newline_glyph, is_multiline, needs_shaping, LANGUAGE_NAMES, has_emoji, detect_script, emoji_clusters, load_brand, drawn_chain, label_chain, layer_base_chain, matrix_chain, overlay_format, range_chain, rgb_chain_to_bt709, video_args, add_common, apply_common, emit, aac_args, cfr_args, cfr_filter, cfr_at_input, with_cfr, default_output, die, escape_drawtext, ffmpeg_base, info, probe, run_keeping_subtitles, validate_color, X264_PRESETS, time_arg, fmt_secs
+from _common import STATE, script_font_for_text, drawtext_clean, drawtext_line_metrics, drawtext_text_opts, drawtext_draws_newline_glyph, is_multiline, needs_shaping, LANGUAGE_NAMES, has_emoji, detect_script, emoji_clusters, load_brand, drawn_chain, label_chain, layer_base_chain, matrix_chain, overlay_format, range_chain, rgb_chain_to_bt709, video_args, add_common, apply_common, emit, cfr_args, cfr_filter, cfr_at_input, with_cfr, default_output, die, escape_drawtext, ffmpeg_base, info, probe, run_keeping_subtitles, validate_color, X264_PRESETS, time_arg, fmt_secs
 from _common.emit import note, warn
 from _common.placement import measure_placement
 from _common.color import is_rgb
-from _common.decision import length_output_t, window_expr, windowed_overlay_x
+from _common.decision import whole_numbers, kept_audio_args, layer_defaults, length_output_t, window_expr, windowed_overlay_x
 from _common.alpha import (add_alpha_args, audio_line, check_alpha_args, decoder_args_for, default_ext, finish_chain,
                            has_alpha_plane, report as alpha_report, source_alpha, source_format, tag_args, video_line)
 from _common.probe import display_size, refuse_not_a_still, square_pixels, square_pixels_note
@@ -72,11 +72,7 @@ def position_exprs(pos: str, margin: int, text_mode: bool, margins: Optional[dic
     if pos in POS:
         x, y = (e.format(**m) for e in POS[pos])
     else:
-        try:
-            xs, ys = pos.split(",")
-            xv, yv = int(xs), int(ys)
-        except ValueError:
-            die(f"bad --position '{pos}': use X,Y in pixels or one of {', '.join(POS)}")
+        xv, yv = whole_numbers(pos, ",", 2, signed=True) or die(f"bad --position '{pos}': use X,Y in pixels or one of {', '.join(POS)}")
         x = f"W-w{xv}" if xv < 0 else str(xv)
         y = f"H-h{yv}" if yv < 0 else str(yv)
     if text_mode:
@@ -353,12 +349,10 @@ def main() -> int:
         if not brand.get("logo"):
             die("--logo needs a brand.json with a 'logo' entry")
         args.image = brand["logo"]
-        if args.position == ap.get_default("position"):
-            args.position = brand.get("logo_position", "top-right")
-        if args.scale is None and args.scale_percent is None:  # a given 0 is refused below, not replaced
-            args.scale = int(brand.get("logo_scale", 160))
-        if args.opacity == 1.0:
-            args.opacity = float(brand.get("logo_opacity", 1.0))
+    # one reading with the XMEML export (layer_defaults): a default value under a brand is unset
+    args.position, args.opacity, args.margin, scale, platform_margins = layer_defaults(
+        bool(args.logo), brand if args.brand else None, args.position, args.opacity, args.margin, args.scale)
+    args.scale = scale if args.scale_percent is None else args.scale  # a given 0 is refused below, not replaced
     if args.text is not None and not args.text.strip():
         die("--text is blank -- give the words to draw", kind="input")
     if not (args.image or args.text or args.video):
@@ -369,8 +363,6 @@ def main() -> int:
         die("--scale and --scale-percent size an image, logo or video layer; text size is --font-size", kind="input")
     font_file_from = "--font-file"  # what the refusal of a font file that is not one names
     if args.brand:
-        if args.margin == ap.get_default("margin"):
-            args.margin = int(brand.get("safe_margin", args.margin))
         if args.font == ap.get_default("font"):
             args.font = brand.get("font", args.font)
         if not args.font_file and brand.get("font_file"):
@@ -444,7 +436,7 @@ def main() -> int:
     # and wins; without either, the historical 24 px default is unchanged.
     safe_margins = None
     args.platform = resolve_platform(args.platform)
-    if args.platform and args.margin == ap.get_default("margin") and PLATFORMS[args.platform].get("frame"):
+    if args.platform and platform_margins and PLATFORMS[args.platform].get("frame"):
         # a dry run has no real frame to measure (the probe is stubbed rather than guessed), so
         # fall back to the destination's own delivery frame -- which is what the fitted
         # intermediate this stage runs on will be anyway
@@ -470,10 +462,6 @@ def main() -> int:
         die(f"--scale must be a positive width in px, got {args.scale}")
     if args.scale_percent is not None and args.scale_percent <= 0:
         die(f"--scale-percent must be more than 0, got {args.scale_percent:g}")
-    if args.fade < 0:
-        die(f"--fade must be 0 or more seconds, got {args.fade:g}")
-    if args.border < 0:
-        die(f"--border must be 0 or more px, got {args.border}")
     if args.chromakey and not args.video:
         die("--chromakey needs --video")
     if args.chromakey:
@@ -574,6 +562,11 @@ def main() -> int:
         pip_meta = probe(args.video)
         if not pip_meta.get("video"):
             die(f"--video {args.video} has no video stream")
+        if pip_meta.get("audio_streams"):  # its picture is drawn, its sound is not mixed in: say so, not only in --help
+            warn(f"--video {args.video} has sound, and the output carries only the main input's: "
+                 "put the layer's in afterwards with audio.py OUT --replace LAYER (or --music LAYER to mix it)",
+                 "audio_tracks_dropped", source=len(meta.get("audio_streams") or []) + len(pip_meta["audio_streams"]),
+                 kept=1 if meta.get("audio_streams") else 0, dropped=len(pip_meta["audio_streams"]))
         layer_fps = pip_meta["video"].get("fps")
         placements = parse_placements(args.place, fps, layer_fps, pip_meta, meta) if args.place else []
         # bounds from the video streams (a longer audio track would let a range run past the last
@@ -740,7 +733,7 @@ def main() -> int:
             note(f"--hw: --alpha-codec {alpha_codec} stays on the CPU (no VideoToolbox encoder writes it with its alpha)")
     else:
         cmd += video_args(meta, args.crf, args.preset, convert_matrix=not args.video) + cfr_args(meta)
-        cmd += aac_args() if meta.get("audio") else ["-an"]
+        cmd += kept_audio_args(meta, output, args.audio_stream) if meta.get("audio") else ["-an"]
     if cfr_filter(meta):
         # the conform of a VFR source is the fps filter (in a graph, on the main picture as it is
         # decoded): the encoder line's -fps_mode cfr alone let a frame run up to two frames late (#512)
