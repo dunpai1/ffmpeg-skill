@@ -942,6 +942,14 @@ CI (`.github/workflows/ci.yml`) runs on every pull request and on pushes to `mai
 
 Contributing a change: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Also on Halfdesk
+
+https://github.com/user-attachments/assets/c7bc958c-5f8d-4d01-b463-31cec1891d79
+
+Prefer a window over the terminal? [Halfdesk](https://halfdesk.io/suites/transcript-cutter?ref=repo-ffmpeg-skill) makes Transcript Cutter, a free third-party desktop app based on the method of `ffmpeg-skill` 4.40. Strike lines out of the transcript, frame the picture, clean the sound, and get one checked file for each platform.
+
+[![Add to Halfdesk](https://halfdesk.io/add-to-halfdesk.svg)](https://halfdesk.io/add/transcript-cutter)
+
 ## Docs
 
 | | |
