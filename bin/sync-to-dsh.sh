@@ -1,35 +1,48 @@
 #!/bin/sh
-# Copy this checkout's skill payload into a DSH skills directory.
+# Install this checkout's ffmpeg-skill release into a DSH skills directory.
 #
 #   bin/sync-to-dsh.sh [TARGET]     default: ${DSH_SKILLS_DIR:-$HOME/.dsh/skills}/ffmpeg-skill
 #
-# The checkout is the source of truth: `run.sh`, `LOCAL.md` and the note at the top of `SKILL.md`
-# live here, so an upstream merge is followed by this script instead of a hand-edited install.
-# It overwrites in place and never deletes: if a release removes a file, remove the stale copy by
-# hand (LOCAL.md, "Updating").
+# ffmpeg-skill 5 is one Rust program installed from its npm release. Upstream's own installer
+# (`ffmpeg-skill setup --dir`) writes the skill text into the skills directory, puts the
+# program in the user's Application Support directory and links it into ~/.local/bin. Use it
+# rather than copying files by hand; it also replaces the old 4.x install as a whole.
 set -eu
 
-src=$(cd "$(dirname "$0")/.." && pwd)
-dst=${1:-${DSH_SKILLS_DIR:-$HOME/.dsh/skills}/ffmpeg-skill}
+repo=$(cd "$(dirname "$0")/.." && pwd)
+target=${1:-${DSH_SKILLS_DIR:-$HOME/.dsh/skills}/ffmpeg-skill}
 
-[ -f "$src/SKILL.md" ] || { echo "not a checkout: $src" >&2; exit 1; }
-if [ -d "$dst" ] && [ -n "$(ls -A "$dst" 2>/dev/null)" ] && [ ! -f "$dst/SKILL.md" ]; then
-    echo "refusing: $dst exists and is not a skill directory" >&2
+[ -f "$repo/skills/ffmpeg-skill/SKILL.md" ] && [ -f "$repo/Cargo.toml" ] || {
+    echo "not a ffmpeg-skill checkout: $repo" >&2
+    exit 1
+}
+
+case "$target" in
+    /*) ;;
+    *) target="$PWD/$target" ;;
+esac
+if [ "$(basename "$target")" != ffmpeg-skill ]; then
+    echo "target must be a directory named ffmpeg-skill: $target" >&2
     exit 1
 fi
 
-mkdir -p "$dst"
-for f in SKILL.md README.md LICENSE run.sh LOCAL.md; do
-    cp "$src/$f" "$dst/$f"
-done
-for d in scripts references templates mcp docs; do
-    mkdir -p "$dst/$d"
-    # tar, not cp -R: it can leave __pycache__ behind without deleting anything in the target.
-    ( cd "$src/$d" && tar cf - --exclude '__pycache__' --exclude '*.pyc' . ) |
-        ( cd "$dst/$d" && tar xf - )
-done
+version=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "$repo/Cargo.toml" | head -1)
+[ -n "$version" ] || { echo "cannot read the package version from $repo/Cargo.toml" >&2; exit 1; }
 
-chmod +x "$dst/run.sh"
+# ~/.npm on this machine contains root-owned files (EPERM). Keep npm's cache beside the
+# update state, which is writable to the user.
+state=${FFMPEG_SKILL_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ffmpeg-skill}
+export npm_config_cache=${npm_config_cache:-$state/npm-cache}
+mkdir -p "$npm_config_cache"
 
-version=$(sed -n 's/^[[:space:]]*"version": "\([0-9][0-9.]*\)".*/\1/p' "$src/package.json" | head -1)
-echo "synced ${version:-unknown} from $src -> $dst"
+echo "installing ffmpeg-skill $version into $target"
+(cd "$repo" && npx -y "ffmpeg-skill@$version" setup --dir "$(dirname "$target")") || {
+    echo "upstream setup failed for ffmpeg-skill@$version" >&2
+    exit 1
+}
+
+if ! grep -q '^name: ffmpeg-skill' "$target/SKILL.md" 2>/dev/null; then
+    echo "setup finished but $target/SKILL.md is missing or not ffmpeg-skill" >&2
+    exit 1
+fi
+echo "synced $version from $repo -> $target"

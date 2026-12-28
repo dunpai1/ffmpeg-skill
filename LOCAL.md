@@ -1,97 +1,67 @@
 # macOS / DSH install notes — this fork
 
 Fork: <https://github.com/dunpai1/ffmpeg-skill> · upstream: <https://github.com/kajisho5/ffmpeg-skill>
-· MIT. Forked at `4.25.0` (2026-11-28), after `ffmpeg-skill@4.24.0` had been installed from npm
-into `~/.dsh/skills/ffmpeg-skill`, the DeepSeek Harness skills directory.
+· MIT. The fork has followed upstream 5.x since 2026-12-28 (v5.5.2). Upstream 5 is one Rust program
+shipped from npm as `ffmpeg-skill`; the 4.x Python scripts, their tests and `run.sh` are gone.
 
-What the fork adds on top of upstream `main`:
+What the fork adds on top of upstream:
 
 | Path | What it is |
 | --- | --- |
-| `run.sh` | Launcher that pins `/opt/homebrew/bin/python3.14`, for contexts where `python3` is Apple's 3.9.6 |
-| `LOCAL.md` | This file: the machine's Python/FFmpeg situation and the update procedure |
-| `bin/sync-to-dsh.sh` | Copies the skill payload from this checkout into `${DSH_SKILLS_DIR:-~/.dsh/skills}/ffmpeg-skill` |
-| the note at the top of `SKILL.md` | Tells the reading agent to fall back to `run.sh` when `python3` is 3.9.6 |
+| `bin/sync-to-dsh.sh` | Installs this checkout's version into the DSH skills directory via upstream's installer |
+| `bin/update-from-upstream.sh` | Follows upstream release tags: merge, verify, sync, push |
+| `LOCAL.md` | This file: this machine's install and the update procedure |
 
-`skills/ffmpeg-skill/SKILL.md` is generated from the root `SKILL.md`
-(`python3 .github/scripts/build_plugin_skill.py --write`) and a test keeps the two identical, so the
-note is written in the root file only.
+## Installed on this machine
 
-## How to call a tool
+- Skill: `~/.dsh/skills/ffmpeg-skill/SKILL.md`
+- Program: `~/Library/Application Support/ffmpeg-skill/bin/ffmpeg-skill`
+- Link: `~/.local/bin/ffmpeg-skill` (that directory is on `PATH`)
+- FFmpeg: `~/.local/bin/ffmpeg`, 9.0.2
 
-```sh
-S=~/.dsh/skills/ffmpeg-skill
-python3 $S/scripts/probe.py clip.mp4 --json-brief      # python3 = 3.14.2 here
-python3 $S/scripts/cut.py clip.mp4 --start 1:20 --end 2:05 -o cut.mp4
-python3 $S/scripts/check.py out.mp4 --platform reels
-python3 $S/scripts/_contract.py doctor
-# fallback if python3 resolves to Apple 3.9.6 (minimal PATH):
-$S/run.sh probe.py clip.mp4 --json-brief
-```
+Use the skill's own instructions: start with `ffmpeg-skill` (or `npx -y ffmpeg-skill@<version>`),
+`ffmpeg-skill --help`, or `ffmpeg-skill NAME --help`. If the command is not found, the skill file
+also names the absolute program path. The speech model is separate:
+`ffmpeg-skill setup speech` (not installed by this fork's update).
 
-`run.sh <tool>.py [args]` → `/opt/homebrew/bin/python3.14 <skill-dir>/scripts/<tool>.py [args]`.
-
-## The Python situation (as of 2026-11-28)
-
-- `/usr/bin/python3` is **3.9.6**, shipped inside Xcode Command Line Tools. It is not upgradeable in
-  place: it is SIP-protected, root-owned, and reinstalling the CLT gives the same version back. Do
-  not try to overwrite it — Apple's own tooling links against it.
-- Instead, `~/.local/bin/python3`, `~/.local/bin/python`, `~/.local/bin/pip3` are symlinks to
-  `/opt/homebrew/bin/python3` (**3.14.2**, `python@3.14`), and `~/.local/bin` is forced to the front
-  of `PATH` in `~/.zprofile` and `~/.zshrc`. That second part matters: `/etc/zprofile` runs
-  `path_helper` first, which puts `/usr/bin` ahead of anything appended later, so a plain "prepend
-  if missing" left `python3` resolving to 3.9.6 in real login shells even though non-interactive
-  tool shells saw 3.14.
-- Verified: `zsh -lic 'python3 -V'` → `Python 3.14.2`; `pip3 -V` → pip 25.3 on 3.14.
-- `run.sh` is kept as a fallback for contexts with a minimal `PATH` (GUI-launched apps), where
-  `python3` can still be 3.9.6.
-- Homebrew Python caveats: no `_tkinter` (`brew install python-tk@3.14` if a GUI needs it), and pip
-  is PEP 668 externally-managed — `pip3 install X` fails by design; use a venv or
-  `uv pip install --python /opt/homebrew/bin/python3 X`.
-
-## Machine-specific caveats (measured, not guessed)
-
-- `ffmpeg` 9.0.2 lives at `~/.local/bin/ffmpeg`; `doctor` reports FFmpeg 9.0.2 and 3 VideoToolbox
-  encoders.
-- **No fontconfig.** `doctor` reports every CJK/Indic script font as `unknown`, and `caption.py`
-  warns "could not verify that this machine can render Chinese text". Chinese *did* render correctly
-  in a burn test (libass fell back to a system CJK face), but for deliverables pass
-  `--font-file "/System/Library/Fonts/PingFang.ttc"` (or another face) rather than relying on the
-  fallback. `--lang zh` alone does not silence the warning.
-- `--aspect 9:16 --fit crop` does not upscale: a 1920x1080 source yields 608x1080. That is intended;
-  `export.py --preset reels` does the scale to 1080x1920.
-- Apple VideoToolbox is opt-in (`--hw` / `FFMPEG_SKILL_HW=1`).
-- `doctor` prints ``ffmpeg-skill unknown (this installed copy; re-run `npx ffmpeg-skill`)``
-  because a copied install carries no `package.json`; that hint is upstream's and is no longer
-  how this fork updates — see "Updating".
-- MCP server (`mcp/server.py`) is present but **not** registered in DSH: its default `tools/list` is
-  ~77 kB (~19k tokens), which is worse than loading this skill on demand.
+`ffmpeg-skill doctor` reports `ready: ffmpeg-skill 5.5.2` and ffmpeg 9.0. Its line
+`skill: no agent has it yet` only scans the Claude/Cursor/Codex skills folders upstream knows; it
+does not look in `~/.dsh/skills`, so that line is expected on this DSH install.
 
 ## Updating
 
-The fork is the update source: the skill is copied from a checkout, not installed from npm, and
-one command follows upstream's release tags:
+The fork is the update source: the installed skill and program both come from the release named in
+this checkout, not from a hand-edited copy.
 
 ```sh
-bin/update-from-upstream.sh           # newest vX.Y.Z: fetch, merge, regenerate, test, sync, push
+bin/update-from-upstream.sh           # newest vX.Y.Z: fetch, merge, verify, sync, push
 bin/update-from-upstream.sh --check   # report only; exit 10 means a release is waiting
 ```
 
 - Exit `0` = already current, `10` = updated (with `--check`: update available), `4` = the release
   clashes with this fork's edits and nothing was merged. It refuses a dirty tree, and a failed
-  verification leaves the merge in place but neither syncs nor pushes.
+  check or sync leaves the merge in place but neither syncs nor pushes.
 - Conflicts are predicted with `git merge-tree` before anything is touched, so the working tree is
   never left half-merged.
-- Verification is `tests/test_contract.py -k skill` (16 tests, ~10 s), then `bin/sync-to-dsh.sh`.
-  Everything it did goes to `${XDG_STATE_HOME:-~/.local/state}/ffmpeg-skill/update.log`.
-- A DSH schedule runs it every Monday at 14:00 (Asia/Shanghai) and reports that log line; the schedule
-  itself lives in the harness (and only fires on the first Monday opening after 14:00), not in this repo.
-- By hand, or if `--check` ever reports a conflict: keep the fork's note at the top of `SKILL.md`,
-  then `python3 .github/scripts/build_plugin_skill.py --write` (the generated
-  `skills/ffmpeg-skill/SKILL.md` must match, `tests/test_contract.py` fails otherwise), commit, and
-  `bin/sync-to-dsh.sh`.
-- Pin the release rather than tracking `main` day by day while a deliverable is in flight: upstream
-  ships breaking (`feat!`) changes between minor versions.
-- `npm` is no longer the install path here. If you ever `npm pack` again,
-  `export npm_config_cache=/tmp/npm-cache-ff` first — `~/.npm` has root-owned files that fail the
-  install.
+- The version comes from `Cargo.toml` (`package.version`); the release tag is the newest `vX.Y.Z`
+  from `git ls-remote --tags upstream`.
+- The old Python contract tests are gone in 5.x and this machine has no Rust toolchain. The update
+  script's verification therefore checks the merged `Cargo.toml` version and that
+  `skills/ffmpeg-skill/SKILL.md` is the 5.x skill (frontmatter `name: ffmpeg-skill`, and the line
+  "Run `ffmpeg-skill`"). It does not run upstream's cargo tests.
+- `bin/sync-to-dsh.sh` reads the version, then runs upstream's installer:
+
+  ```sh
+  npx -y ffmpeg-skill@<version> setup --dir "${DSH_SKILLS_DIR:-$HOME/.dsh/skills}"
+  ```
+
+  That writes the skill text (replacing the whole `ffmpeg-skill` directory), installs the program in
+  `~/Library/Application Support/ffmpeg-skill/bin/` and makes the `~/.local/bin/ffmpeg-skill` link.
+  It needs network access. `npm_config_cache` defaults to
+  `${FFMPEG_SKILL_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ffmpeg-skill}/npm-cache`
+  because `~/.npm` has root-owned files that fail with EPERM; set `npm_config_cache` to override.
+- Everything goes to `${FFMPEG_SKILL_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ffmpeg-skill}/update.log`.
+  A DSH schedule runs the script every Monday with
+  `FFMPEG_SKILL_STATE_DIR=/Volumes/YDCP/deepseek/tmp/state/ffmpeg-skill` and reports the log.
+- Before the 5.5.2 migration the last good 4.x tip is the local branch
+  `backup/pre-v5.5.2-20261228` (not pushed). Do not use it for new work.

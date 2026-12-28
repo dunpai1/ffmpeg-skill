@@ -1,6 +1,6 @@
 #!/bin/sh
-# Follow upstream releases: fetch, merge the newest release tag, regenerate the plugin copy,
-# verify, sync into the DSH skills directory, push.
+# Follow upstream releases: fetch, merge the newest release tag, verify, sync into the DSH
+# skills directory, push.
 #
 #   bin/update-from-upstream.sh             # update if upstream has a newer release
 #   bin/update-from-upstream.sh --check     # report only (exit 10 if an update exists)
@@ -58,8 +58,9 @@ if [ -n "$(git status --porcelain)" ]; then
 fi
 
 current=$($python - <<'PY'
-import json
-print(json.load(open("package.json"))["version"])
+import tomllib
+with open("Cargo.toml", "rb") as fh:
+    print(tomllib.load(fh)["package"]["version"])
 PY
 )
 
@@ -135,22 +136,30 @@ if ! git merge --no-edit --no-ff "$ref" > "$state/merge.out" 2>&1; then
 fi
 sed 's/^/  /' "$state/merge.out"
 
-say "checking the generated plugin copy"
-if ! $python .github/scripts/build_plugin_skill.py --check > "$state/build.out" 2>&1; then
-    $python .github/scripts/build_plugin_skill.py --write >> "$state/build.out" 2>&1 \
-        || die "build_plugin_skill.py --write failed" 6
-    git add -A skills/ffmpeg-skill
-    if ! git diff --cached --quiet; then
-        git commit --quiet -m "chore(dsh): regenerate the plugin copy for $latest"
-        say "committed the regenerated plugin copy"
-    fi
-fi
+say "verifying the merged checkout"
+if ! $python - "$latest" > "$state/verify.out" 2>&1 <<'PY'
+import pathlib
+import re
+import sys
+import tomllib
 
-say "running the skill contract subset"
-if ! $python tests/test_contract.py -k skill > "$state/test.out" 2>&1; then
-    tail -30 "$state/test.out" >&2
-    die "tests failed after merging $ref; merge kept, nothing synced or pushed" 6
+version = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"]
+if version != sys.argv[1]:
+    raise SystemExit(f"Cargo.toml is {version}, expected {sys.argv[1]}")
+
+skill = pathlib.Path("skills/ffmpeg-skill/SKILL.md").read_text()
+front = re.match(r"---\n(.*?)\n---\n", skill, re.S)
+if not front or not re.search(r"^name: ffmpeg-skill$", front.group(1), re.M):
+    raise SystemExit("SKILL.md has no ffmpeg-skill frontmatter")
+if "Run `ffmpeg-skill`" not in skill:
+    raise SystemExit("SKILL.md does not describe the 5.x program")
+print(f"verified ffmpeg-skill {version}: Cargo.toml, skills/ffmpeg-skill/SKILL.md")
+PY
+then
+    tail -20 "$state/verify.out" >&2
+    die "verification failed after merging $ref; merge kept, nothing synced or pushed" 6
 fi
+say "$(tail -1 "$state/verify.out")"
 
 if [ "$do_sync" = 1 ]; then
     say "syncing the DSH install"
