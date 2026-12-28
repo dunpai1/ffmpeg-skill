@@ -1,10 +1,236 @@
 # Changelog
 
-> `main` moves ahead of the last published npm/GitHub release; a dependent repo should pin a tagged version, not `main`. See README § Development, "Releasing".
+## 5.5.2
 
-## Unreleased
+### Fixed
 
-(nothing yet)
+- Speech was not heard at all, not a word of it, on a PC or an Intel Mac whose processor knows AVX2 but not AVX-512 VNNI:
+  Intel's Core of the 12th to 14th generation, AMD's Ryzen up to Zen 3 and others. The first two layers of the speech model
+  are worked out in floats now, which is the same on every processor. No model has to be fetched again (#977).
+
+## 5.5.1
+
+### Fixed
+
+- `edit --chapters chapters.txt --captions-to chapters.txt --overwrite` wrote the captions over the list of chapters. The
+  file is an input like any other now, and no input is written.
+- `edit --only 1-2 --first 0.5`, and `in.mp4@1-2 --first 0.5`, showed the first half second of the file and not of the
+  stretch. `--first`, `--duration` and `--last` count within the stretches now; `--from` and `--to` beside them are refused.
+- A single picture out of a stretch (`--only 0-0.5 -o cover.png`, `--last`, `--to`, `--cut`) could show a moment outside it.
+  It is taken from what is used. `--at` beside such a wish is refused: it is a moment of the input as it is.
+- `edit` dropped the subtitle tracks that somebody can switch on, without a word. They stay, with their languages, where the
+  times are what they were, in .mp4, .mov, .mkv and .webm. Where they cannot stay it is said before anything is made.
+- The one call that `edit` says for several (5.5.0) could make something else than they did: a picture of another moment
+  after a cut, a fade that fell on a new sound, two fades at one end, another brightness after a contrast. It is said
+  only where the order makes no difference. `tests/chains.py` makes both ways of 3,000 pairs of wishes and compares them.
+- A program or a script in `FFMPEG_SKILL_LISTENER` that was changed where it lies is asked again. Before, what it had heard
+  the last time came back.
+
+### Changed
+
+- A wish that has nothing to change in the file that is made is named in `notes`: `--gain: there is nothing in a .png for it
+  to change`. What the file cannot hold is refused before anything is written: `--captions-to track`, `--tag` and
+  `--chapters` where there is no place for them, `--mute` for a file that is nothing but sound.
+
+## 5.5.0
+
+### Added
+
+- An edit of what an edit made says the one call that does it all: `cut.mp4 was made by edit: one call does all of it,
+  and encodes the picture once instead of 3 times: ffmpeg-skill edit talk.mp4 -o out.mp4 --cut 1-2 --frame 9:16 --title Hi`.
+  Where the order of the steps counts, nothing is said. The one call makes the same, or what was meant: after
+  `--for shorts` letters also keep clear of the app's buttons, which a second call knows nothing about.
+
+### Changed
+
+- A file that was read is not asked about again while it is the same file: `crop`, `audio`, `denoise` and others start
+  three programs where they started six, and a tool that calls other tools hands on what it knows already.
+
+## 5.4.0
+
+### Added
+
+- `edit --focus right@4`: what is seen changes on the way, in one call and one encode. `all@4-6` shows all of it, `face@6`
+  follows the face. `edit tut.mp4 -o short.mp4 --frame 9:16 --bars --focus right@4` starts wide and is close from 4 s on.
+  Three calls did that before: 5.0 s, now 2.0 s, and the picture is encoded once and not twice.
+
+### Changed
+
+- Every command that starts FFmpeg is 0.1 to 0.2 s quicker: a picture out of a video takes 0.26 s, not 0.38 s. What a
+  build of FFmpeg can do is asked only when something is missing, and its version together with the first file.
+
+## 5.3.0
+
+### Changed
+
+- `scenes --beats` and `cut --snap beats` hear the beat of real music (#887). Of 60 made songs with a known tempo, 5.2.2
+  found the tempo, or half or double of it, in 49 and was sure of 10. Now it is 60 and 58. Playing without a beat, talk
+  and noise are no longer taken for music: 5 of 25 were, now none.
+- `check` names what it did not look at: what the picture shows, such as the same words twice (#902).
+
+## 5.2.2
+
+### Fixed
+
+- `make short` and `review` ran out of memory and died from about 28 stretches to cut out: every cut doubled what was
+  kept in mind. 280 cuts are planned as quickly as ten now.
+
+### Changed
+
+- `review` with a file of captions shows the words at once and listens for the pauses behind them. For an hour of talk
+  that is 0.2 s, not 38 s; the first plan is there after 25 s, not 43 s.
+- The review page answers faster when there is much to show: with an hour and 10,800 words a stroke takes 89 ms, not
+  160 ms.
+
+## 5.2.1
+
+### Fixed
+
+- The same `edit` or `make short` once more gave the first answer although a file had changed: the word times that lie
+  beside captions (`talk.words.json`), and any file whose size and time were what they had been. Every file a call reads
+  is known now, a small one by what is in it.
+- `make short --no-cache` gave the answer that was kept of the call before.
+
+### Changed
+
+- `edit --no-pauses --captions auto` takes the sound out of the file once, not twice.
+
+## 5.2.0
+
+### Added
+
+- `prove` says how fine it sees. What came out is spoilt on purpose, its pictures so and so much too late, and read once
+  more: "would have been noticed: sound beside its picture by 0.03 s". What would not have been noticed is said too.
+- `prove` says too: the first second shows nothing while its sound runs; a small picture and its sound come at different
+  times; one single picture for a whole song; `-itsoffset` is lost in a file with a sound alone; the files of a list have
+  other samples or clocks than the first; `zoompan` holds a video still; `-itsoffset` freezes what stands beside it; `-r`
+  behind numbered pictures leaves most of them out; and why `concat:` plays only the first of several MP4 files.
+- `tests/prove_faults.py`: 25 made-up mistakes, 33 that people asked about on Stack Overflow and Super User, and 31
+  commands that are right. 5.0.0 pointed out 15 of the 25, and 14 of the first 25 real ones.
+
+### Fixed
+
+- `prove` told a wrong length for clips with different clocks joined with `-c copy`: 10 s where ffmpeg makes 58 s.
+- `prove` said that the last seconds have no sound where a shorter sound was mixed into a longer one.
+- `prove` could not open numbered pictures (`f%03d.png`).
+- `prove` told sound out of step where `-copyts` lets a file start late: both are counted from the 0 of the file now.
+- `prove` looks at every stretch of the picture by itself: one stretch out of step among several was not told.
+- Sound that is 0.04 s off is told (it was 0.1 s), and where speed or the number of pictures is changed no more is told
+  than can be seen there.
+- What `silenceremove`, `mpdecimate`, a choice by scene and the like would take out is not known on a double: the length
+  is "at most" so much, the line says "less what silenceremove takes out", and where it goes out of the sound alone, that
+  picture and sound come apart behind it.
+- `trim` without `setpts` was not told where the sound had its `asetpts`.
+- A Matroska file whose sound starts late was given a double with too long a sound.
+
+## 5.1.0
+
+### Added
+
+- `setup` finds Gemini CLI, GitHub Copilot, OpenCode and Muse Code too, beside Claude Code, Cursor and Codex, and says for
+  whom it put the skill where: `--gemini`, `--copilot`, `--opencode`, `--muse`. These four and Codex read one folder,
+  `~/.agents/skills`, so one copy serves them all. `doctor` names them.
+- `setup --uninstall` with the name of one of them says who else reads that folder.
+- READMEs in Simplified Chinese and Korean.
+
+### Fixed
+
+- The skill's description, the READMEs and the plugin's text said that a narrower frame follows whoever speaks. It follows
+  a face: of several, the one that fills most of the picture.
+
+## 5.0.0
+
+One program in place of 41 scripts, and nothing to install but FFmpeg. You say what should change, your agent makes one
+call, and the file is measured after it is written. Everything 5.0 does another way than 4.x, call by call, is in
+[docs/changes-5.0.md](docs/changes-5.0.md).
+
+### Added
+
+- `edit`: any number of wishes in one call and one encode: parts, joins, shape, captions, title, text, logo, sound, speed,
+  size, fades, chapters. Captions, chapters and tags move with every cut.
+- `make short`: somebody talking becomes an upright clip: pauses and ums out, the face kept in the frame, words lit up as
+  they are said, loudness set. Too long for the place, it lists the sentences by number to choose from.
+- `edit --behind PHOTO_OR_VIDEO` puts somebody out of a green or blue screen before something else.
+- `edit --smaller` finds the strength at which a picture starts to suffer, and stays one step before it.
+- `review` is an editor in the browser: strike a word and the picture is cut there. `make short --page` writes it as one
+  file that can be sent to somebody.
+- `prove "ffmpeg ..."` says what an FFmpeg command of your own would make, before it touches a file.
+- `look --strip` draws a whole video as one picture and names the moments at which something changes.
+- `setup`, `setup speech` and `doctor`. Speech is heard by the program itself; no other engine is needed.
+- `edit --no-ums` and `make short` take the hesitating out and leave the words beside it whole. Where an "um" ends is read from
+  the sound itself (English; other languages by what is heard).
+  In 15 minutes of English meetings with 339 ums, 72 % of them go and 95 % of the cuts are ums; of 1,622 words 12 are lost
+  and 48 lose an edge, and another listener understands the result as well as the original.
+- The spoken language is found out by itself: right for 48 of 48 talks in 13 languages, English with a Dutch accent among them.
+- Several agents can hear, correct and caption one video, or work through one folder, at the same time
+  (`caption --split`, `--part`, `--merge`). 15 minutes of talk, 224 captions put into another language by one small model:
+  99 s for one agent, 74 s for two, 55 s for four; all captions there and no time changed. Hearing the 15 minutes takes
+  110 s on four cores whoever asks, and is done once.
+- Another program can do the listening, whisper.cpp, faster-whisper or Parakeet for one: `FFMPEG_SKILL_LISTENER` holds its
+  command line ([docs/listeners.md](docs/listeners.md)).
+- `edit --captions en.srt --captions ja.srt --captions-to track`: several languages to choose from. `edit --gain -6@0:30-0:40`:
+  quieter or louder for a while.
+- Subtitles that are in the picture already are found, and left out of a cropped frame (#902).
+
+### Changed
+
+- Quicker, on 65 seconds of 1920x1080 talk and four cores: cut, vertical, captions and loudness together 83.3 s → 17.3 s;
+  loudness 15.6 s → 4.1 s; pauses out 38.2 s → 15.2 s; captions 49.0 s → 25.2 s. A title or a word corrected in a clip of
+  `make short`: 24 s → 6 s (`benchmarks/speed.py`).
+- What an agent reads first is 6,614 characters, down from 15,475. The 24 everyday requests of `benchmarks/tasks.py` take
+  6,157 written tokens, down from 24,666, and come out right 72 times of 72, up from 67.
+- The MCP server is `ffmpeg-skill mcp`: four tools, plain schemas (#948), one form of a call (#853).
+- Results say one fact once, as a number, and `null` with a reason where something was not measured.
+- An option whose old value would silently mean something else is refused with the new call written out: `redact --rect`,
+  `audio --denoise-strength`, `join --allow-silent N`.
+- `check` judges only what you state or the place you name. `export` no longer cuts a video to a place's length by itself.
+- A tool asked for by another name (`blur`, `slowmo`, `pip`) answers with the call that does it, and so does an option of
+  `edit` that belongs to a tool of its own (`--split-screen`, `--audio-track`).
+- A wish said twice adds up (`--cut 1-2 --cut 5-6`) or is asked about; the 41 tools say that only the last one counts.
+
+### Fixed
+
+- `fit --aspect 9:16` gives 1080x1920 instead of a small picture with bars (#860, #936).
+- A caption without a place to break (Chinese between Japanese lines, Korean without spaces, a long address) goes on in the
+  next line; a long word drawn smaller keeps its first and last letters.
+- `edit --frame 9:16` gives 1080x1920 from 720p on, and an upright video stays upright with `--for x`, `linkedin` and `youtube`.
+- A second sound track that is left out is named by every command (#935, #939).
+- A mono cutaway in a 5.1 video is heard where it is placed (#947).
+- `render --init` and `--write-project` write nothing in a dry run (#942); six more from #940.
+- `join --sample-rate` counts for videos too; a time over a thousand hours or a sample rate nothing plays is refused at once
+  instead of running for days; `h265` is taken for `hevc`.
+- Thai, Hindi and other stacked scripts are shaped in every caption (#879); emoji are drawn in colour.
+- Beats: other tempos that fit are named (#887, #895). GIF: frame rate, dither and palette size (#889, #892).
+- Chapters follow a change of speed; interlaced and 10-bit sources are named (#696, #894).
+
+### Removed
+
+- Python. The scripts, `scripts/_contract.py` and `mcp/server.py` are gone: `ffmpeg-skill NAME`, `ffmpeg-skill tools --json`
+  and `ffmpeg-skill mcp` take their place.
+- Other speech engines (`--engine` is taken and not used) and their environment variables.
+
+### Thanks
+
+To the people whose reports and pull requests are in this release. The program is new, so their code could not be taken as it
+was; what it was for is here, and tested.
+
+- @iiankitsingh: `fit --aspect 9:16` alone gives a frame that can be uploaded, and the table of sizes (#936)
+- @lvhaojie456: a mono cutaway in a 5.1 video is heard where it is placed (#947)
+- @thejesh23: a benchmark does not count as right what it has no way to check (#951)
+- @robert19001-cmyk: MCP schemas that strict clients accept (#948)
+- @M-Colley: the other tempos that fit are named (#895)
+- @romanized and @mr-codastic: frame rate, dither and colours of a GIF (#889, #892); @mr-codastic: interlaced sources (#894)
+- @zhangkom: stacked Thai marks (#879)
+- @wlzksilva: a Portuguese README (#835)
+
+## 4.40.44
+
+_Automated release: version and notes generated from pull requests merged since 4.40.43._
+
+### Fixed
+
+- The maintainer report on upload guidance (`.github/scripts/upload_guidance_report.py`) refuses a blank value in any evidence field (source, published limit, verification date, scope) and names the field. A published limit of one space counted as evidence and the row was reported as fresh; a blank scope passed too (#937).
+- Refuse blank values in the upload guidance evidence (#937) (#938)
 
 ## 4.40.44
 
